@@ -29,6 +29,7 @@ export interface Preview extends Summary {
 export interface Overview {
   groups: Record<string, string>
   accounts: Account[]
+  availability: Record<string, { scheduled: boolean, blocked: string | null }> | null
   revision: number | null
   config: Config
   keys: Named[]

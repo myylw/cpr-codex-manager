@@ -18,6 +18,10 @@ struct Fake {
     closes: usize,
     deny: bool,
     read_group: bool,
+    account_page: bool,
+    status: Option<&'static str>,
+    duty: Option<&'static str>,
+    disabled: bool,
     groups_unavailable: bool,
     conflict: bool,
 }
@@ -41,13 +45,17 @@ impl Fake {
                 empty(json!({"version":v}))
             }
             "host.http.dispatch" => {
-                assert_eq!(
-                    p["uri"],
-                    "/api/admin/account-groups/options?page=1&pageSize=100"
-                );
+                self.account_page =
+                    p["uri"] == "/api/admin/accounts?page=1&pageSize=100&provider=openai";
+                if !self.account_page {
+                    assert_eq!(
+                        p["uri"],
+                        "/api/admin/account-groups/options?page=1&pageSize=100"
+                    );
+                }
                 assert_eq!(p["method"], "GET");
                 assert_eq!(p["headers"], json!([]));
-                if self.groups_unavailable {
+                if self.groups_unavailable && !self.account_page {
                     return Err(PluginFault::new(ErrorCode::Fault, "目录暂时不可用"));
                 }
                 self.read_group = false;
@@ -60,6 +68,10 @@ impl Fake {
                     empty(json!({"eof":true,"trailers":null}))
                 } else {
                     self.read_group = true;
+                    if self.account_page {
+                        let items=self.ids.iter().map(|id|json!({"id":id,"enabled":!self.disabled,"status":self.status.unwrap_or("normal"),"scheduleDuty":self.duty})).collect::<Vec<_>>();
+                        return Ok((json!({"eof":false,"trailers":null}),serde_json::to_vec(&json!({"code":200,"data":{"items":items,"page":{"page":1,"totalPages":1}}})).unwrap()));
+                    }
                     Ok((
                         json!({"eof":false,"trailers":null}),
                         serde_json::to_vec(
@@ -79,11 +91,11 @@ impl Fake {
                     json!({"provider_id":"openai","cursor":null,"limit":200})
                 );
                 payload(
-                    json!({"accounts":self.ids.iter().map(|id|json!({"account_id":id,"provider_id":"openai","credential_revision":1,"name":id,"authentication_kind":"oauth","enabled":true,"credential_state":"ready","has_refresh_token":true})).collect::<Vec<_>>(),"next_cursor":null}),
+                    json!({"accounts":self.ids.iter().map(|id|json!({"account_id":id,"provider_id":"openai","credential_revision":1,"name":id,"authentication_kind":"oauth","enabled":!self.disabled,"credential_state":"ready","has_refresh_token":true})).collect::<Vec<_>>(),"next_cursor":null}),
                 )
             }
             "host.data.accounts.list" => payload(
-                json!({"schema_version":1,"accounts":self.ids.iter().map(|id|json!({"account_id":id,"provider_id":"openai","name":id,"group_ids":["g"],"enabled":true,"updated_at_ms":0})).collect::<Vec<_>>(),"next_cursor":null}),
+                json!({"schema_version":1,"accounts":self.ids.iter().map(|id|json!({"account_id":id,"provider_id":"openai","name":id,"group_ids":["g"],"enabled":!self.disabled,"updated_at_ms":0})).collect::<Vec<_>>(),"next_cursor":null}),
             ),
             "host.data.keys.get" => payload(
                 json!({"schema_version":1,"client_key_id":"k","enabled":true,"group_ids":["g"]}),
@@ -329,4 +341,41 @@ async fn group_labels_are_optional_and_never_change_membership() {
     assert_eq!(code, 200);
     assert_eq!(after["groups"], json!({}));
     assert_eq!(before["accounts"], after["accounts"]);
+}
+
+#[tokio::test]
+async fn host_restrictions_prevent_inspection_without_claiming_cooldown() {
+    let mut p = Peer::start().await;
+    let mut h = Fake {
+        ids: vec!["a".into()],
+        ..Fake::default()
+    };
+    h.setup(&mut p, true).await;
+    let manual = json!({"revision":1,"id":"a","method":"candy"});
+    for (status, duty) in [
+        ("normal", Some("offDuty")),
+        ("normal", Some("quotaReached")),
+        ("quota_paused", None),
+        ("quota_exhausted", None),
+        ("error", None),
+        ("rate_limited", None),
+    ] {
+        h.status = Some(status);
+        h.duty = duty;
+        h.tick(&mut p).await;
+        assert_eq!(h.api(&mut p, "inspect", Some(manual.clone())).await.0, 409);
+        assert!(h.state["plan"].1["rows"].get("a").is_some());
+        assert!(h.requests.is_empty());
+        assert!(!h.state.keys().any(|k| k.starts_with("a-")));
+    }
+    h.status = None;
+    h.duty = Some("onDuty");
+    h.disabled = true;
+    assert_eq!(h.api(&mut p, "inspect", Some(manual)).await.0, 409);
+    h.tick(&mut p).await;
+    assert!(h.state["plan"].1["rows"].get("a").is_none());
+    assert!(h.requests.is_empty());
+    h.disabled = false;
+    h.tick(&mut p).await;
+    assert_eq!(h.requests.len(), 1);
 }

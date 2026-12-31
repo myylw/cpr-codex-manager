@@ -209,6 +209,10 @@ pub async fn reconcile(h: &HostClient, cancel: &CallCancellation) -> Result<(), 
         }
     }
     host::put(h, "sync", &sync, v).await?;
+    if !due.is_empty() {
+        let status = host::availability(h, &due).await?;
+        due.retain(|id| status.get(id).is_some_and(|s| s.blocked.is_none()));
+    }
     let work = stream::iter(due.into_iter().enumerate())
         .map(|(i, id)| {
             let plan = &plan;

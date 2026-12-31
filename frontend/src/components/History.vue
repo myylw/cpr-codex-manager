@@ -71,7 +71,8 @@ const rows = computed(() => visible.value.map((id) => {
   const cells = Array.from({ length: 24 }, (_, i) => entries.find(e => e.at > start + i * hour && e.at <= start + (i + 1) * hour))
   const latest = entries.at(-1)
   const rest = props.saved.config.rotation && props.saved.current.ranges[id]?.some(([a, b]) => a <= now && now < b)
-  const reason = props.dirty ? '请先保存' : !props.saved.config.key || !props.saved.config.model ? '未配置' : !props.authorized?.includes(id) ? '未授权' : rest ? '休息中' : latest && latest.at + hour > now ? `冷却至 ${time(latest.at + hour)}` : ''
+  const state = props.saved.availability?.[id]
+  const reason = props.dirty ? '请先保存' : !state ? '状态待确认' : state.blocked || (!props.saved.config.key || !props.saved.config.model ? '未配置' : !props.authorized?.includes(id) ? '未授权' : rest ? '休息中' : latest && latest.at + hour > now ? `冷却至 ${time(latest.at + hour)}` : '')
   return { id, cells, reason }
 }))
 const totals = computed(() => {

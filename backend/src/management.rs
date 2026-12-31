@@ -115,6 +115,16 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
         ("GET", "overview") => {
             let accounts = host::directory(h).await?;
             let keys = host::keys(h).await?;
+            let enabled = accounts
+                .iter()
+                .filter(|a| a.enabled)
+                .map(|a| a.id.clone())
+                .collect::<Vec<_>>();
+            let availability = match host::availability(h, &enabled).await {
+                Ok(data) => Some(data),
+                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                Err(_) => None,
+            };
             let groups = match host::group_names(h).await {
                 Ok(groups) => groups,
                 Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
@@ -127,7 +137,7 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
                 .map_err(|_| host::invalid())?;
             let (sync, _) = host::get::<Sync>(h, "sync").await?;
             Ok(
-                json!({"revision":rev,"config":old.config,"accounts":accounts,"groups":groups,"keys":keys,"sync":sync.at,"current":current}),
+                json!({"revision":rev,"config":old.config,"accounts":accounts,"availability":availability,"groups":groups,"keys":keys,"sync":sync.at,"current":current}),
             )
         }
         ("POST", "preview" | "save") => {
@@ -197,6 +207,10 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
             if !host::eligible(&host::directory(h).await?, &old.config.scope).contains(&m.id) {
                 return Err(conflict());
             }
+            let status = host::availability(h, std::slice::from_ref(&m.id)).await?;
+            if status.get(&m.id).is_none_or(|s| s.blocked.is_some()) {
+                return Err(conflict());
+            }
             let e = inspection::inspect(h, &old, rev, &m.id, Some(m.method), &call.cancellation)
                 .await?;
             Ok(json!(e))
@@ -218,9 +232,10 @@ pub async fn handle(
                 ErrorCode::InvalidInput => {
                     (400, "请检查休息时长、值班人数、巡检间隔、模型和检测方法")
                 }
-                ErrorCode::Conflict if call.request.path == "inspect" => {
-                    (409, "账号正在休息、冷却中或名单已变更，请刷新后查看")
-                }
+                ErrorCode::Conflict if call.request.path == "inspect" => (
+                    409,
+                    "宿主限制、休息、冷却或名单变更，暂时不能巡检，请刷新后查看",
+                ),
                 ErrorCode::Conflict => (409, "名单或配置已变化，请刷新并重新预览"),
                 ErrorCode::Capacity => (
                     413,

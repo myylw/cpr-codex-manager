@@ -257,12 +257,50 @@ pub async fn authorized(
     Ok(allowed)
 }
 
-// 分组名只用于展示。调用固定的宿主相对路由，使用 CPR 的插件身份，不转发用户请求头。
-pub async fn group_names(h: &HostClient) -> Result<BTreeMap<String, String>, PluginFault> {
+// 固定的宿主内部只读路由，使用插件身份，绝不转发管理页请求头。
+async fn admin_page<T: DeserializeOwned>(h: &HostClient, uri: String) -> Result<T, PluginFault> {
     use gateway_plugin_sdk::{
         call::middleware::http::Version,
         client::{HttpBody, HttpFrame, HttpRequest},
     };
+    #[derive(Deserialize)]
+    struct Envelope<T> {
+        code: u16,
+        data: T,
+    }
+    let mut response = h
+        .dispatch_http(HttpRequest {
+            settings: serde_json::Value::Null,
+            method: "GET".into(),
+            uri,
+            version: Version::Http11,
+            headers: vec![],
+            timeout_ms: Some(3000),
+            body: HttpBody::empty(),
+        })
+        .await?;
+    if response.status != 200 {
+        response.body.close().await?;
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    while let Some(frame) = response.body.read().await? {
+        if let HttpFrame::Data(chunk) = frame {
+            if bytes.len() + chunk.len() > 1024 * 1024 {
+                response.body.close().await?;
+                return Err(invalid());
+            }
+            bytes.extend(chunk);
+        }
+    }
+    let value: Envelope<T> = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if value.code != 200 {
+        return Err(invalid());
+    }
+    Ok(value.data)
+}
+
+pub async fn group_names(h: &HostClient) -> Result<BTreeMap<String, String>, PluginFault> {
     #[derive(Deserialize)]
     struct Group {
         id: String,
@@ -272,45 +310,16 @@ pub async fn group_names(h: &HostClient) -> Result<BTreeMap<String, String>, Plu
     struct Directory {
         items: Vec<Group>,
     }
-    #[derive(Deserialize)]
-    struct Envelope {
-        code: u16,
-        data: Directory,
-    }
     let mut names = BTreeMap::new();
     for page in 1..=50 {
-        let mut response = h
-            .dispatch_http(HttpRequest {
-                settings: serde_json::Value::Null,
-                method: "GET".into(),
-                uri: format!("/api/admin/account-groups/options?page={page}&pageSize=100"),
-                version: Version::Http11,
-                headers: vec![],
-                timeout_ms: Some(3000),
-                body: HttpBody::empty(),
-            })
-            .await?;
-        if response.status != 200 {
-            response.body.close().await?;
-            return Err(invalid());
-        }
-        let mut bytes = Vec::new();
-        while let Some(frame) = response.body.read().await? {
-            if let HttpFrame::Data(chunk) = frame {
-                if bytes.len() + chunk.len() > 1024 * 1024 {
-                    response.body.close().await?;
-                    return Err(invalid());
-                }
-                bytes.extend(chunk);
-            }
-        }
-        let value: Envelope = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        if value.code != 200 {
-            return Err(invalid());
-        }
-        let last = value.data.items.len() < 100;
+        let data: Directory = admin_page(
+            h,
+            format!("/api/admin/account-groups/options?page={page}&pageSize=100"),
+        )
+        .await?;
+        let last = data.items.len() < 100;
         let before = names.len();
-        for item in value.data.items {
+        for item in data.items {
             names.insert(item.id, item.name);
         }
         if last || names.len() == before {
@@ -318,4 +327,81 @@ pub async fn group_names(h: &HostClient) -> Result<BTreeMap<String, String>, Plu
         }
     }
     Ok(names)
+}
+
+#[derive(Serialize)]
+pub struct Availability {
+    pub scheduled: bool,
+    pub blocked: Option<&'static str>,
+}
+
+// access.check 只校验访问范围。临时状态不改变排班顺序，巡检认领前另行核验。
+pub async fn availability(
+    h: &HostClient,
+    ids: &[String],
+) -> Result<BTreeMap<String, Availability>, PluginFault> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Item {
+        id: String,
+        enabled: bool,
+        status: String,
+        schedule_duty: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Page {
+        items: Vec<Item>,
+        page: Meta,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Meta {
+        page: u32,
+        total_pages: u32,
+    }
+    let mut missing: BTreeSet<_> = ids.iter().map(String::as_str).collect();
+    let mut result = BTreeMap::new();
+    for page in 1..=100 {
+        if missing.is_empty() {
+            break;
+        }
+        let data: Page = admin_page(
+            h,
+            format!("/api/admin/accounts?page={page}&pageSize=100&provider=openai"),
+        )
+        .await?;
+        if data.page.page != page {
+            return Err(invalid());
+        }
+        for item in data.items {
+            if !missing.remove(item.id.as_str()) {
+                continue;
+            }
+            let blocked = match (
+                item.enabled,
+                item.status.as_str(),
+                item.schedule_duty.as_deref(),
+            ) {
+                (false, _, _) | (_, "disabled", _) => Some("已停用"),
+                (_, "quota_paused", _) => Some("额度暂停"),
+                (_, "quota_exhausted", _) => Some("额度耗尽"),
+                (_, "rate_limited", _) => Some("限流中"),
+                (_, "normal", Some("offDuty")) => Some("宿主休班"),
+                (_, "normal", Some("quotaReached")) => Some("班次达限"),
+                (_, "normal", Some("onDuty") | None) => None,
+                _ => Some("账号异常"),
+            };
+            result.insert(
+                item.id,
+                Availability {
+                    scheduled: item.schedule_duty.is_some(),
+                    blocked,
+                },
+            );
+        }
+        if page >= data.page.total_pages {
+            break;
+        }
+    }
+    Ok(result)
 }

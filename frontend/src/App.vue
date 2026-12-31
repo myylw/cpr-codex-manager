@@ -43,6 +43,8 @@ const groups = computed(() => {
   return [...ids].sort((a, b) => (saved.value?.groups?.[a] ?? a).localeCompare(saved.value?.groups?.[b] ?? b, 'zh-CN'))
 })
 const inactive = computed(() => new Set(accounts.value.filter(a => !a.enabled).map(a => a.id)))
+const scheduled = computed(() => report.value?.ids.filter(id => saved.value?.availability?.[id]?.scheduled).length ?? 0)
+const blocked = computed(() => report.value?.ids.filter(id => saved.value?.availability?.[id]?.blocked).length ?? 0)
 const invalid = computed(() => {
   const c = config.value
   if (!c)
@@ -218,6 +220,13 @@ onMounted(() => void load())
               </select>
             </div>
             <small>已选 {{ report?.ids.length ?? '—' }} 个已启用账号 · 目录中 {{ inactive.size }} 个已停用</small>
+          </div>
+          <div v-if="!saved.availability" class="hint">
+            无法读取 CPR 账号状态，巡检前会重新核验。
+          </div>
+          <div v-else-if="(scheduled && config.rotation) || blocked" class="hint">
+            <span v-if="scheduled && config.rotation">{{ scheduled }} 个账号也在 CPR 原生排班中，两套排班同时生效。</span>
+            <span v-if="blocked">当前 {{ blocked }} 个账号受宿主限制，巡检会跳过。</span>
           </div>
           <div v-if="config.scope.type !== 'all'" class="choices">
             <label v-for="id in config.scope.type === 'groups' ? groups : accounts.map(a => a.id)" :key="id" :for="`cm-member-${id}`">
