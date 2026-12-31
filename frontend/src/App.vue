@@ -283,10 +283,21 @@ onMounted(() => void load())
                 <label for="cm-hours">每号每日休息目标 <input id="cm-hours" v-model.number="config.hours" type="range" min="0" max="16" step="1"><b>{{ config.hours }} 小时</b></label>
                 <label for="cm-mode">至少值班<select id="cm-mode" :value="config.minimum === null ? 'auto' : 'manual'" @change="config.minimum = ($event.target as HTMLSelectElement).value === 'auto' ? null : Math.max(1, report?.preview.minimum ?? 1)"><option value="auto">自动跟随人数</option><option value="manual">手动指定</option></select></label>
                 <label v-if="config.minimum !== null" for="cm-minimum"><input id="cm-minimum" v-model.number="config.minimum" aria-label="最低人数" type="number" min="1" max="500"> 个账号</label>
+                <div class="actions">
+                  <label for="cm-backfill">
+                    补位策略<select id="cm-backfill" v-model="config.backfill">
+                      <option value="strict">严格轮休（推荐）</option>
+                      <option value="available">可用性优先</option>
+                    </select>
+                  </label>
+                  <HelpTip label="补位策略">
+                    严格轮休时，当班账号都忙或受限也不提前补位，新会话可能暂时不可用。可用性优先时，允许即将结束休息的账号临时补位。两种策略都保留绑定会话和宿主指定账号，不改变排班和额度限制。
+                  </HelpTip>
+                </div>
               </div>
             </section>
             <section :aria-busy="pending">
-              <Timeline v-if="report" :p="report.preview" :names="names" :target="config.hours" :active="config.rotation" :simulated="simulation" />
+              <Timeline v-if="report" :p="report.preview" :names="names" :target="config.hours" :active="config.rotation" :simulated="simulation" :backfill="config.backfill" />
               <p v-else-if="pending">
                 正在计算排班…
               </p>

@@ -1,4 +1,4 @@
-//! 时间单位为 UTC 毫秒。预览和调度共享同一套半开区间与补位规则。
+//! 时间单位为 UTC 毫秒。预览和调度共享半开区间，临时补位只影响本次选号。
 use crate::model::{Method, ReasoningEffort};
 use gateway_plugin_sdk::call::policy::{
     AccountScheduleCandidate as Candidate, AccountScheduleDecision as Decision,
@@ -51,10 +51,21 @@ pub enum InspectionMode {
     Interval,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Backfill {
+    Strict,
+    // 缺少此字段的已保存方案沿用原策略，新实例由 Config::default 选择严格轮休。
+    #[default]
+    Available,
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
     pub rotation: bool,
+    #[serde(default)]
+    pub backfill: Backfill,
     pub scope: Scope,
     pub style: Style,
     pub preset_version: u8,
@@ -75,6 +86,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             rotation: false,
+            backfill: Backfill::Strict,
             scope: Scope::All,
             style: Style::Balanced,
             preset_version: 1,
@@ -290,8 +302,9 @@ impl Plan {
                 blocked.push(c)
             }
         }
-        // 正常席位全繁忙时保留最早醒来的可用候选。全员繁忙也为排队保留一个入口。
-        if !kept_ready
+        // 严格模式允许过滤本轮全部普通候选。可用性优先时保留一个补位或排队入口。
+        if self.config.backfill == Backfill::Available
+            && !kept_ready
             && (blocked.iter().any(|c| c.available) || blocked.len() == candidates.len())
             && let Some((i, _)) = blocked
                 .iter()
@@ -491,8 +504,13 @@ mod tests {
         serde_json::from_value(serde_json::json!({"account_id":id,"session_bound":false,"role":"ordinary","available":true,"weight":1,"in_flight":0,"maximum_concurrency":5})).unwrap()
     }
     #[test]
-    fn scheduling_never_takes_over_existing_sessions_or_empties_a_pool() {
-        let p = plan(3, 8, None);
+    fn old_plans_keep_their_backfill_behavior() {
+        let mut p = plan(3, 8, None);
+        let mut old = serde_json::to_value(&p.config).unwrap();
+        assert_eq!(old["backfill"], "strict");
+        old.as_object_mut().unwrap().remove("backfill");
+        p.config = serde_json::from_value(old).unwrap();
+        assert_eq!(p.config.backfill, Backfill::Available);
         let rest = candidate("000");
         let mut ready = candidate("unknown");
         assert_eq!(
@@ -515,6 +533,36 @@ mod tests {
         }
         ready.available = false;
         assert_eq!(p.schedule(&[rest, ready], 0), Decision::Delegate);
+    }
+    #[test]
+    fn strict_only_filters_ordinary_new_sessions_even_if_everyone_is_busy() {
+        let mut p = plan(5, 12, None);
+        let rest = candidate("000");
+        let mut busy = candidate("001");
+        busy.available = false;
+        for candidates in [vec![rest.clone()], vec![rest.clone(), busy.clone()]] {
+            assert_eq!(
+                p.schedule(&candidates, 0),
+                Decision::DelegateFiltered {
+                    exclude_account_ids: vec!["000".into()]
+                }
+            );
+        }
+        for role in [Role::FollowOnly, Role::Pinned, Role::Ordinary] {
+            let c = Candidate {
+                role,
+                session_bound: role == Role::Ordinary,
+                ..rest.clone()
+            };
+            assert_eq!(p.schedule(&[c], 0), Decision::Delegate);
+        }
+        let before = p.breaks(0, DAY);
+        p.config.backfill = Backfill::Available;
+        assert_eq!(p.schedule(&[rest.clone(), busy], 0), Decision::Delegate);
+        assert_eq!(before, p.breaks(0, DAY));
+        p.config.rotation = false;
+        p.config.backfill = Backfill::Strict;
+        assert_eq!(p.schedule(&[rest], 0), Decision::Delegate);
     }
     #[test]
     fn single_account_expansion_makes_new_member_ready() {

@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import type { Preview } from '@/api/modules/manager'
+import type { Config, Preview } from '@/api/modules/manager'
 import { computed, ref, watch } from 'vue'
 import { duration, hour, seats, time, total } from '@/api/modules/manager'
 
 import HelpTip from './HelpTip.vue'
 
-const props = defineProps<{ p: Preview, names: Record<string, string>, target: number, simulated: boolean, active: boolean }>()
+const props = defineProps<{ p: Preview, names: Record<string, string>, target: number, simulated: boolean, active: boolean, backfill: Config['backfill'] }>()
 const ids = computed(() => Object.keys(props.p.ranges))
 const next = computed(() => Object.values(props.p.ranges).flat(2).filter(t => t > props.p.at && t < props.p.at + 24 * hour).sort((a, b) => a - b)[0])
 const page = ref(0)
@@ -25,7 +25,7 @@ function span(id: string) {
   <div class="line">
     <h2>
       未来 24 小时<HelpTip label="未来 24 小时">
-        按本地时间展示排班。休息时优先暂停接新会话，已有绑定可以继续。其他账号都忙时允许提前补位。名单变化当天休息可能缩短。实际可用人数还受 CPR 的启停、原生排班、并发和额度限制。
+        按本地时间展示排班。休息时暂停接新会话，已有绑定可以继续。{{ backfill === 'strict' ? '当班账号不可用时也不提前补位。' : '当班账号不可用时允许提前补位。' }}名单变化当天休息可能缩短。额度耗尽不计入休息，不改变排班。
       </HelpTip><small v-if="simulated || !active">{{ simulated ? '模拟名单' : '轮休关闭 · 仅预览' }}</small>
     </h2>
     <div class="legend">

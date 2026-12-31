@@ -7,6 +7,7 @@ export type Method = keyof typeof labels
 export const modes = { global: '全局同步', individual: '独立轮换', interval: '原有间隔' }
 export interface Config {
   rotation: boolean
+  backfill: 'strict' | 'available'
   scope: { type: 'all' } | { type: 'groups' | 'fixed', ids: string[] }
   style: typeof styles[number]['id']
   presetVersion: number
