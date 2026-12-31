@@ -21,6 +21,7 @@ const open = ref(false)
   <div class="choices">
     <label v-for="q in questions" :key="q.method" :for="`cm-method-${q.method}`">
       <input :id="`cm-method-${q.method}`" v-model="methods" type="checkbox" :value="q.method">{{ labels[q.method] }}
+      <span v-if="methods.length > 1 && methods.includes(q.method)" class="order" :aria-label="`轮换顺序第 ${methods.indexOf(q.method) + 1} 题`">{{ methods.indexOf(q.method) + 1 }}</span>
     </label>
   </div>
   <div v-if="open && selected" class="question">

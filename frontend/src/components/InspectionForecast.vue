@@ -98,6 +98,9 @@ function describe(cell: ForecastCell, start: number) {
   gap: 14px;
   min-width: 0;
 }
+.forecast > .line > button {
+  margin-inline-start: auto;
+}
 .schedule {
   display: grid;
   align-items: center;

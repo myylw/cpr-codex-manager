@@ -323,11 +323,11 @@ async function run(id: string) {
       </div>
       <div v-if="windows && maxPage" class="pager">
         <button :disabled="columnPage >= maxPage" @click="columnPage++">
-          更早
+          更早时段
         </button>
         <small>第 {{ groups.length - columnPage * width - columns.length + 1 }}–{{ groups.length - columnPage * width }} 列 / 共 {{ groups.length }} 列</small>
         <button :disabled="!columnPage" @click="columnPage--">
-          较新
+          较新时段
         </button>
       </div>
       <p v-if="data && windows && !groups.length" class="muted">

@@ -61,5 +61,5 @@ export function useWindowColumns() {
   }
   window.addEventListener('resize', resize)
   onUnmounted(() => window.removeEventListener('resize', resize))
-  return computed(() => width.value >= 1000 ? 6 : width.value >= 780 ? 4 : width.value >= 560 ? 3 : width.value >= 365 ? 2 : 1)
+  return computed(() => width.value >= 1000 ? 6 : width.value >= 780 ? 4 : width.value >= 560 ? 3 : width.value >= 333 ? 2 : 1)
 }

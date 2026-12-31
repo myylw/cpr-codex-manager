@@ -348,7 +348,7 @@ onMounted(() => void load())
                 </div>
                 <small v-if="config.inspectionMode !== 'interval'">值班时段内随机巡检 · 每号每窗最多 1 次</small>
               </div>
-              <BudgetMeter v-model="config.dailyLimit" :budget="saved.budget" :estimated="estimated" :windowed="config.inspectionMode !== 'interval'" />
+              <BudgetMeter v-model="config.dailyLimit" :budget="saved.budget" :estimated="estimated" :automatic="config.automatic" :windowed="config.inspectionMode !== 'interval'" />
               <QuestionBank v-model="config.methods" :questions="saved.questions" />
               <div v-if="report && config.key && config.model" class="note">
                 <span v-if="report.access?.target && report.access.target !== config.model">全局映射至 {{ report.access.target }} · </span>

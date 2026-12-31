@@ -4,7 +4,7 @@ import { computed } from 'vue'
 import { time } from '@/api/modules/manager'
 import HelpTip from './HelpTip.vue'
 
-const props = defineProps<{ budget: Overview['budget'], estimated: number | null, windowed: boolean }>()
+const props = defineProps<{ budget: Overview['budget'], estimated: number | null, windowed: boolean, automatic: boolean }>()
 const limit = defineModel<number | null>({ required: true })
 const left = computed(() => limit.value ? Math.max(0, limit.value - props.budget.used) : 0)
 function toggle() {
@@ -20,7 +20,7 @@ function toggle() {
         <label for="cm-cap"><input id="cm-cap" type="checkbox" :checked="limit !== null" @change="toggle">{{ limit === null ? '限制请求数' : '每日最多' }}</label>
         <label v-if="limit !== null" for="cm-limit"><input id="cm-limit" v-model.number="limit" aria-label="每日请求上限" type="number" min="1" max="36000"> 次</label>
       </div>
-      <small v-if="estimated !== null && windowed">明日按窗口预计 {{ estimated }} 次<HelpTip label="窗口用量估算">按 UTC+8 下一个自然日的授权账号和值班交集试算，跨日窗口只在预测执行点所在日期计一次。未扣除每日预算、手动检测和 CPR 临时限制。</HelpTip></small>
+      <small v-if="estimated !== null && windowed">{{ automatic ? '明日按窗口预计' : '若开启，明日按窗口预计' }} {{ estimated }} 次{{ limit && limit < estimated ? ` · 预算最多 ${limit} 次` : '' }}<HelpTip label="窗口用量估算">按 UTC+8 下一个自然日的授权账号和值班交集试算，跨日窗口只在预测执行点所在日期计一次。未扣除每日预算、手动检测和 CPR 临时限制。</HelpTip></small>
       <small v-else-if="estimated !== null">按值班时长估算，自动巡检约 {{ estimated }} 次 / 天</small>
     </div>
     <div class="line">
