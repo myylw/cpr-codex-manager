@@ -20,6 +20,8 @@ pub fn registration() -> ManagementRegistration {
     ManagementRegistration {
         routes: [
             ("GET", "overview"),
+            ("GET", "quotas"),
+            ("POST", "quota-apply"),
             ("POST", "preview"),
             ("POST", "save"),
             ("POST", "history"),
@@ -116,6 +118,11 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
     let h = &call.host;
     if !call.request.query.is_empty() {
         return Err(bad());
+    }
+    match (call.request.method.as_str(), call.request.path.as_str()) {
+        ("GET", "quotas") => return crate::quota::list(h).await,
+        ("POST", "quota-apply") => return crate::quota::apply(h, read(&call.payload)?).await,
+        _ => {}
     }
     let (old, rev) = host::get::<Plan>(h, "plan").await?;
     match (call.request.method.as_str(), call.request.path.as_str()) {
@@ -260,6 +267,12 @@ pub async fn handle(
                 ErrorCode::Cancelled => return Err(e),
                 ErrorCode::PermissionDenied => {
                     (403, "请确认执行 Key 已启用，并有权访问所选账号和模型")
+                }
+                ErrorCode::InvalidInput if call.request.path == "quota-apply" => {
+                    (400, "请勾选账号并设置 1 至 100 的整数百分比或解除上限")
+                }
+                ErrorCode::Conflict if call.request.path == "quota-apply" => {
+                    (409, "账号或额度设置已变化，本次未写入，请刷新后重新选择")
                 }
                 ErrorCode::InvalidInput => {
                     (400, "请检查休息时长、值班人数、巡检间隔、模型和检测方法")

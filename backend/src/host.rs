@@ -257,10 +257,37 @@ pub async fn authorized(
     Ok(allowed)
 }
 
-// 固定的宿主内部只读路由，使用插件身份，绝不转发管理页请求头。
+// 固定的宿主内部路由，使用插件身份，不接收外部 URL 或管理页请求头。
 async fn admin_page<T: DeserializeOwned>(h: &HostClient, uri: String) -> Result<T, PluginFault> {
+    admin_json(h, uri, None).await
+}
+
+pub async fn update_quotas(
+    h: &HostClient,
+    ids: &[String],
+    settings: &serde_json::Value,
+) -> Result<(), PluginFault> {
+    let payload = serde_json::json!({"accountIds":ids,"quotaSettings":settings});
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Updated {
+        account_ids: Vec<String>,
+    }
+    let response: Updated =
+        admin_json(h, "/api/admin/accounts/batch-update".into(), Some(payload)).await?;
+    if response.account_ids.iter().collect::<BTreeSet<_>>() != ids.iter().collect::<BTreeSet<_>>() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+async fn admin_json<T: DeserializeOwned>(
+    h: &HostClient,
+    uri: String,
+    payload: Option<serde_json::Value>,
+) -> Result<T, PluginFault> {
     use gateway_plugin_sdk::{
-        call::middleware::http::Version,
+        call::middleware::{MiddlewareHeader, http::Version},
         client::{HttpBody, HttpFrame, HttpRequest},
     };
     #[derive(Deserialize)]
@@ -268,15 +295,27 @@ async fn admin_page<T: DeserializeOwned>(h: &HostClient, uri: String) -> Result<
         code: u16,
         data: T,
     }
+    let (method, headers, body) = if let Some(payload) = payload {
+        (
+            "POST",
+            vec![MiddlewareHeader {
+                name: "content-type".into(),
+                value: b"application/json".to_vec(),
+            }],
+            HttpBody::from_bytes(serde_json::to_vec(&payload).map_err(|_| invalid())?),
+        )
+    } else {
+        ("GET", vec![], HttpBody::empty())
+    };
     let mut response = h
         .dispatch_http(HttpRequest {
             settings: serde_json::Value::Null,
-            method: "GET".into(),
+            method: method.into(),
             uri,
             version: Version::Http11,
-            headers: vec![],
-            timeout_ms: Some(3000),
-            body: HttpBody::empty(),
+            headers,
+            timeout_ms: Some(if method == "POST" { 15000 } else { 3000 }),
+            body,
         })
         .await?;
     if response.status != 200 {
@@ -327,6 +366,52 @@ pub async fn group_names(h: &HostClient) -> Result<BTreeMap<String, String>, Plu
         }
     }
     Ok(names)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageMeta {
+    page: u32,
+    total_pages: u32,
+    total: usize,
+}
+
+pub async fn quota_accounts(h: &HostClient) -> Result<Vec<crate::quota::Account>, PluginFault> {
+    #[derive(Deserialize)]
+    struct Page {
+        items: Vec<crate::quota::Account>,
+        page: PageMeta,
+    }
+    let mut result = Vec::new();
+    let mut seen = BTreeSet::new();
+    for page in 1..=100 {
+        let data: Page = admin_page(
+            h,
+            format!("/api/admin/accounts?page={page}&pageSize=100&provider=openai"),
+        )
+        .await?;
+        if data.page.page != page {
+            return Err(invalid());
+        }
+        for item in data.items {
+            if !seen.insert(item.id.clone()) {
+                return Err(invalid());
+            }
+            if item.is_oauth() {
+                result.push(item);
+            }
+        }
+        if result.len() > LIMIT {
+            return Err(PluginFault::new(ErrorCode::Capacity, "账号目录超过 500 项"));
+        }
+        if page >= data.page.total_pages {
+            if seen.len() != data.page.total {
+                return Err(invalid());
+            }
+            return Ok(result);
+        }
+    }
+    Err(invalid())
 }
 
 #[derive(Serialize)]

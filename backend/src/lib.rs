@@ -5,6 +5,7 @@ mod inspection;
 mod management;
 mod model;
 mod policy;
+mod quota;
 
 use gateway_plugin_sdk::{
     Manifest,
