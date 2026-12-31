@@ -737,3 +737,61 @@ async fn two_accounts_same_question_independent_sessions_and_results() {
     }
     assert_eq!(h.state["inspection-budget"].1["used"], 2);
 }
+
+#[tokio::test]
+async fn comparison_does_not_mutate_on_preview_or_survive_configuration_changes() {
+    let mut p = Peer::start().await;
+    let mut h = Fake {
+        ids: vec!["a".into()],
+        ..Fake::default()
+    };
+    let mut d = h.setup(&mut p, false).await;
+    let mut job = json!({"ids":["a"],"method":"fingerprint","revision":1,"mode":"now"});
+    assert_eq!(
+        h.api(&mut p, "compare-preview", Some(job.clone())).await.0,
+        400
+    );
+    job["method"] = json!("trace");
+    job["mode"] = json!("next");
+    assert_eq!(
+        h.api(&mut p, "compare-preview", Some(job.clone())).await.0,
+        400
+    );
+    job["mode"] = json!("now");
+    let before = h.state.clone();
+    assert_eq!(h.api(&mut p, "compare-preview", Some(job)).await.0, 200);
+    assert_eq!(before, h.state);
+    preview_and_start(&mut h, &mut p, "now", 1).await;
+    d["revision"] = json!(1);
+    assert_eq!(
+        h.api(&mut p, "save", Some(d.clone())).await.1["revision"],
+        1
+    );
+    d["config"]["effort"] = json!("low");
+    assert_eq!(h.api(&mut p, "save", Some(d)).await.1["revision"], 2);
+    h.tick(&mut p).await;
+    let report = h.api(&mut p, "comparison", None).await.1;
+    assert_eq!(report["batch"]["rows"]["a"]["status"], "skipped");
+    assert!(h.requests.is_empty());
+    assert!(!h.state.contains_key("inspection-budget"));
+}
+
+#[tokio::test]
+async fn new_settings_reject_missing_models_and_invalid_budgets() {
+    let mut p = Peer::start().await;
+    let mut h = Fake {
+        ids: vec!["a".into()],
+        ..Fake::default()
+    };
+    let mut d = h.setup(&mut p, false).await;
+    d["revision"] = json!(1);
+    d["config"]["model"] = json!("unlisted");
+    assert_eq!(h.api(&mut p, "save", Some(d.clone())).await.0, 403);
+    d["config"]["model"] = json!("test");
+    for cap in [0, 36001] {
+        d["config"]["dailyLimit"] = json!(cap);
+        assert_eq!(h.api(&mut p, "save", Some(d.clone())).await.0, 400);
+    }
+    assert_eq!(h.state["plan"].0, 1);
+    assert!(h.requests.is_empty());
+}

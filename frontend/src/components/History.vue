@@ -4,7 +4,7 @@ import { computed, onUnmounted, ref, watch } from 'vue'
 import { hour, labels, manager, outcomes, time } from '@/api/modules/manager'
 import HelpTip from './HelpTip.vue'
 
-const props = defineProps<{ saved: Overview, names: Record<string, string>, dirty: boolean, authorized: string[] | null }>()
+const props = defineProps<{ saved: Overview, names: Record<string, string>, dirty: boolean, authorized: string[] | null, restricted: string[] }>()
 const emit = defineEmits<{ busy: [value: boolean], changed: [] }>()
 const page = ref(0)
 const ids = computed(() => Object.keys(props.saved.current.ranges))
@@ -86,7 +86,7 @@ async function show(id: string, cell: Cell, at?: number) {
     const entries = await manager.details(id, cell.start, cell.end)
     if (n !== detailSeq)
       return
-    details.value = entries.filter(entry => cell.samples.some(sample => entry.at === sample.at))
+    details.value = entries.filter(entry => recent.value ? entry.at === selected.value?.at : cell.samples.some(sample => entry.at === sample.at))
     if (!detail.value)
       close()
   }
@@ -105,15 +105,17 @@ function blocked(id: string, now: number, latest?: number) {
   const state = props.saved.availability?.[id]
   const config = props.saved.config
   if (props.dirty)
-    return '请先保存'
+    return '待确认'
   if (!state)
     return '状态待确认'
   if (state.blocked)
     return state.blocked
   if (!config.key || !config.model)
     return '未配置'
-  if (!props.authorized?.includes(id))
-    return '未授权'
+  if (!props.authorized)
+    return '权限待核实'
+  if (!props.authorized.includes(id))
+    return props.restricted.includes(id) ? '模型受限' : '未授权'
   if (config.rotation && props.saved.current.ranges[id]?.some(([a, b]) => a <= now && now < b))
     return '休息中'
   if (config.dailyLimit && props.saved.budget.used + (manual.value === 'fingerprint' ? 3 : 1) > config.dailyLimit)
@@ -174,6 +176,10 @@ async function refresh() {
       error.value = String(e)
   }
 }
+watch([recent, issues], () => {
+  close()
+  confirm.value = ''
+})
 watch(method, (m) => {
   if (!m)
     same.value = false
@@ -267,7 +273,7 @@ async function run(id: string) {
         </div>
       </div>
       <div v-if="data" class="metrics">
-        <div><small>本页符合预期<HelpTip label="符合预期比例">仅统计可判定的样本，分母包含符合预期和偏差。平均耗时取这些样本的有效耗时。异常账号包含偏差、请求失败和证据不足。</HelpTip></small><strong>{{ all.rate }} <small>{{ all.passed }} / {{ all.judged }}</small></strong></div>
+        <div><small>本页符合率<HelpTip label="符合预期比例">仅统计可判定的样本，分母包含符合预期和偏差。平均耗时取这些样本的有效耗时。异常账号包含偏差、请求失败和证据不足。</HelpTip></small><strong>{{ all.rate }} <small>{{ all.passed }} / {{ all.judged }}</small></strong></div>
         <div><small>偏差</small><strong>{{ all.misses }} 次</strong></div>
         <div><small>请求失败 / 证据不足</small><strong>{{ all.errors }} / {{ all.weak }}</strong></div>
         <div><small>平均耗时</small><strong>{{ all.elapsed }}</strong></div>
@@ -368,6 +374,12 @@ async function run(id: string) {
 </template>
 
 <style scoped>
+.metrics div > small {
+  display: inline-flex;
+  gap: 2px;
+  align-items: center;
+  min-height: 26px;
+}
 .recent {
   display: flex;
   gap: 4px;

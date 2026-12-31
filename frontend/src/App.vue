@@ -14,6 +14,8 @@ import QuestionBank from './components/QuestionBank.vue'
 import QuotaTools from './components/QuotaTools.vue'
 import Timeline from './components/Timeline.vue'
 
+const expanded = ref(false)
+const catalogRevision = ref(0)
 const stale = ref(false)
 const saved = ref<Overview>()
 const config = ref<Config>()
@@ -26,6 +28,8 @@ const busy = ref(false)
 const checking = ref(false)
 const add = ref(0)
 const omit = ref<string | null>(null)
+const selectedKey = computed(() => saved.value?.keys.find(k => k.id === config.value?.key && k.enabled))
+const settingsOpen = computed(() => expanded.value || !selectedKey.value || !config.value?.model)
 const simulation = computed(() => !!add.value || !!omit.value)
 const dirty = computed(() => JSON.stringify(config.value) !== JSON.stringify(saved.value?.config))
 const accounts = computed(() => report.value?.accounts ?? saved.value?.accounts ?? [])
@@ -95,7 +99,7 @@ let timer: number | undefined
 function draft(): Draft {
   return { config: config.value!, revision: saved.value!.revision, ids: report.value?.ids ?? [], add: add.value, omit: omit.value }
 }
-watch([config, add, omit], () => {
+watch([config, add, omit, catalogRevision], () => {
   const n = ++generation
   info.value = ''
   error.value = ''
@@ -132,10 +136,14 @@ async function load(save = false) {
     report.value = undefined
     stale.value = false
     saved.value = data
+    if (!data.config.key || !data.config.model || !data.keys.some(k => k.id === data.config.key && k.enabled))
+      expanded.value = true
     reset()
     config.value = JSON.parse(JSON.stringify(data.config))
-    if (save)
+    if (save) {
+      expanded.value = !selectedKey.value || !data.config.model
       info.value = '已保存，新的设置已生效'
+    }
   }
   catch (e) {
     error.value = String(e)
@@ -294,31 +302,51 @@ onMounted(() => void load())
                 检测设置<HelpTip label="检测设置">
                   自动巡检每次轮换一道已选题目，休息时跳过。答错或超时不重试，结果不改变排班。手动和自动共享每号 60 分钟冷却。巡检通过 CPR 发送，沿用账号的代理配置。
                 </HelpTip>
-              </h2><label for="cm-automatic"><input id="cm-automatic" v-model="config.automatic" class="switch" type="checkbox">{{ config.automatic ? '自动巡检开启' : '自动巡检关闭' }}</label>
+              </h2>
+              <small v-if="!settingsOpen" class="condition">
+                {{ selectedKey?.name }} · {{ config.model }} / {{ config.effort || '默认' }} · {{ config.automatic ? `每 ${config.interval} 小时` : '仅手动' }} · 今日预留 {{ saved.budget.used }}{{ config.dailyLimit ? ` / ${config.dailyLimit}` : '' }} 次
+                <template v-if="report && !pending"> · {{ report.authorized ? `授权 ${report.authorized.length}/${report.ids.length}` : '权限待核实' }}</template>
+              </small>
+              <div class="actions">
+                <label v-if="settingsOpen" for="cm-automatic"><input id="cm-automatic" v-model="config.automatic" class="switch" type="checkbox">{{ config.automatic ? '自动巡检开启' : '自动巡检关闭' }}</label>
+                <button v-if="selectedKey && config.model" type="button" :aria-expanded="settingsOpen" @click="expanded = !settingsOpen">
+                  {{ settingsOpen ? '收起设置' : '展开设置' }}
+                </button>
+              </div>
             </div>
-            <div class="controls">
-              <label for="cm-key">执行 Key<select id="cm-key" v-model="config.key"><option value="">请选择</option><option v-for="k in saved.keys" :key="k.id" :value="k.id" :disabled="!k.enabled">{{ k.name }}{{ k.enabled ? '' : ' · 已停用' }}</option></select></label>
-              <ModelPicker v-model="config.model" :client-key="config.key" />
-              <label for="cm-effort">推理强度<select id="cm-effort" v-model="config.effort"><option :value="null">默认</option><option v-for="v in ['low', 'medium', 'high', 'xhigh', 'max']" :key="v">{{ v }}</option></select></label>
-              <label for="cm-interval">每 <input id="cm-interval" v-model.number="config.interval" type="number" min="1" max="168"> 小时</label>
-            </div>
-            <BudgetMeter v-model="config.dailyLimit" :budget="saved.budget" :estimated="config.automatic && report?.authorized ? Math.round(estimated) : null" />
-            <QuestionBank v-model="config.methods" :questions="saved.questions" />
-            <div v-if="report && config.key && config.model" class="note">
-              <span v-if="report.access?.target && report.access.target !== config.model">全局映射至 {{ report.access.target }} · </span>
-              {{ report.authorized ? `Key 已授权 ${report.authorized.length} / ${report.ids.length} 个账号` : '暂时无法核验权限' }}<template v-if="report.access?.target">
-                <span v-if="report.access.restricted.length"> · 模型受限 {{ report.access.restricted.length }}</span>
-                <span v-if="report.ids.length > report.access.allowed.length + report.access.restricted.length"> · 账号无权限 {{ report.ids.length - report.access.allowed.length - report.access.restricted.length }}</span>
-              </template>
-            </div>
+            <template v-if="settingsOpen">
+              <div class="controls">
+                <label for="cm-key">执行 Key<select id="cm-key" v-model="config.key"><option value="">请选择</option><option v-for="k in saved.keys" :key="k.id" :value="k.id" :disabled="!k.enabled">{{ k.name }}{{ k.enabled ? '' : ' · 已停用' }}</option></select></label>
+                <ModelPicker v-model="config.model" :client-key="config.key" @refresh="catalogRevision++" />
+                <label for="cm-effort">推理强度<select id="cm-effort" v-model="config.effort"><option :value="null">默认</option><option v-for="v in ['low', 'medium', 'high', 'xhigh', 'max']" :key="v">{{ v }}</option></select></label>
+                <label for="cm-interval">每 <input id="cm-interval" v-model.number="config.interval" type="number" min="1" max="168"> 小时</label>
+              </div>
+              <BudgetMeter v-model="config.dailyLimit" :budget="saved.budget" :estimated="config.automatic && report?.authorized ? Math.round(estimated) : null" />
+              <QuestionBank v-model="config.methods" :questions="saved.questions" />
+              <div v-if="report && config.key && config.model" class="note">
+                <span v-if="report.access?.target && report.access.target !== config.model">全局映射至 {{ report.access.target }} · </span>
+                {{ report.authorized ? `Key 已授权 ${report.authorized.length} / ${report.ids.length} 个账号` : '暂时无法核验权限' }}<template v-if="report.access?.target">
+                  <span v-if="report.access.restricted.length"> · 模型受限 {{ report.access.restricted.length }}</span>
+                  <span v-if="report.ids.length > report.access.allowed.length + report.access.restricted.length"> · 账号无权限 {{ report.ids.length - report.access.allowed.length - report.access.restricted.length }}</span>
+                </template>
+              </div>
+            </template>
           </section>
         </fieldset>
         <p v-else-if="busy">
           正在读取账号目录…
         </p>
         <Comparison v-if="saved && tab === 'check'" :saved="saved" :names="names" :dirty="dirty || busy || pending || simulation || checking" :authorized="report?.authorized ?? null" @busy="checking = $event" @complete="!dirty && !simulation && !checking && load()" />
-        <History v-if="saved && tab === 'check'" :saved="saved" :names="names" :dirty="dirty || busy || pending || simulation || checking" :authorized="report?.authorized ?? null" @busy="checking = $event" @changed="load()" />
+        <History v-if="saved && tab === 'check'" :saved="saved" :names="names" :dirty="dirty || busy || pending || simulation || checking" :authorized="report?.authorized ?? null" :restricted="report?.access?.restricted ?? []" @busy="checking = $event" @changed="load()" />
       </template>
     </main>
   </ZConfigProvider>
 </template>
+
+<style scoped>
+.condition {
+  flex: 1;
+  overflow-wrap: anywhere;
+  min-width: 140px;
+}
+</style>

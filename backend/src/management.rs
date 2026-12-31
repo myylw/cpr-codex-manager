@@ -206,7 +206,11 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
                 if real != d.ids {
                     return Err(conflict());
                 }
-                if d.config.automatic {
+                // 关闭自动巡检时允许保留暂时离线的旧设置；新选择须能通过目录核对。
+                let changed = d.config.key != old.config.key || d.config.model != old.config.model;
+                if d.config.automatic
+                    || (changed && !d.config.key.is_empty() && !d.config.model.is_empty())
+                {
                     let access = auth?;
                     if access.target.is_none() || (!real.is_empty() && access.allowed.is_empty()) {
                         return Err(PluginFault::new(
@@ -214,6 +218,9 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
                             "巡检范围未授权",
                         ));
                     }
+                }
+                if plan == old && rev.is_some() {
+                    return Ok(json!({"revision":rev}));
                 }
                 let revision = host::put(h, "plan", &plan, rev).await?;
                 Ok(json!({"revision":revision}))
@@ -351,6 +358,10 @@ pub async fn handle(
                 ErrorCode::PermissionDenied => {
                     (403, "请确认执行 Key 已启用，并有权访问所选账号和模型")
                 }
+                _ if call.request.path == "models" => (
+                    502,
+                    "无法读取该 Key 的模型目录，请在 CPR 核实账号模型缓存后重试",
+                ),
                 ErrorCode::InvalidInput if call.request.path.starts_with("compare-") => (
                     400,
                     "请选择 1 至 50 个账号和一道轻量题。下轮同题需要先开启自动巡检",

@@ -4,6 +4,7 @@ import { manager } from '@/api/modules/manager'
 import HelpTip from './HelpTip.vue'
 
 const props = defineProps<{ clientKey: string }>()
+const emit = defineEmits<{ refresh: [] }>()
 const model = defineModel<string>({ required: true })
 const list = ref<string[]>([])
 const loading = ref(false)
@@ -46,10 +47,10 @@ watch(() => props.clientKey, load, { immediate: true })
     <HelpTip label="请求模型">
       由 CPR 提供所选 Key 的可见模型。按全局映射预检账号权限，插件别名及动态路由以宿主执行结果为准。
     </HelpTip>
-    <button v-if="clientKey" type="button" :disabled="loading" @click="load">
+    <button v-if="clientKey" type="button" :disabled="loading" @click="load(); emit('refresh')">
       刷新目录
     </button>
-    <small v-if="error" role="alert">目录读取失败，请重试</small>
+    <small v-if="error" role="alert">目录不可用，请检查 CPR 的账号模型缓存后重试</small>
     <small v-else-if="clientKey && !loading && model && !list.includes(model)" role="alert">当前模型不可见，请重选</small>
   </div>
 </template>
@@ -62,8 +63,16 @@ watch(() => props.clientKey, load, { immediate: true })
   gap: 6px;
   max-width: 100%;
 }
+label {
+  flex-wrap: nowrap;
+}
 select {
-  width: min(225px, 100%);
+  width: min(188px, 42vw);
+}
+@media (max-width: 460px) {
+  select {
+    width: min(155px, 36vw);
+  }
 }
 button {
   font-size: 12px;

@@ -123,10 +123,10 @@ async function action(kind: 'preview' | 'start' | 'stop') {
       <div class="actions">
         <h2>
           同题横评<HelpTip label="同题横评">
-            同一 Key、请求模型、推理强度和题目版本，每号独立会话。下轮同题替换各账号下次到期的自动巡检，等待上限为巡检间隔加 24 小时。本轮加测从下次维护开始，最多等待 30 分钟。只保留最近一组汇总，单号记录仍保留 30 天。
+            同一 Key、请求模型、推理强度和题目版本，每号独立会话。下轮同题替换各账号下次到期的自动巡检，等待上限为巡检间隔加 24 小时。本轮加测从下次维护开始，最多等待 30 分钟。保存新设置或名单变化会停止等待中的任务。已发出的请求会继续执行。只保留最近一组汇总，单号记录仍保留 30 天。
           </HelpTip>
         </h2>
-        <small v-if="batch && !editing">{{ labels[batch.method] }} · 已结束 {{ done }}/{{ rows.length }} · 符合 {{ passed }} · 跳过 {{ skipped }}</small>
+        <small v-if="batch && !editing">{{ labels[batch.method] }} · 已处理 {{ done }}/{{ rows.length }} · 符合 {{ passed }} · 跳过 {{ skipped }}</small>
         <small v-else-if="!editing">{{ !saved.config.key || !saved.config.model ? '先配置并保存执行 Key 和模型' : '使用相同条件对比多个账号' }}</small>
       </div>
       <div class="actions">
@@ -224,6 +224,7 @@ async function action(kind: 'preview' | 'start' | 'stop') {
   overflow-wrap: anywhere;
 }
 .result i {
+  background: var(--cell, var(--edge));
   display: inline-block;
   width: 9px;
   height: 9px;
