@@ -9,10 +9,28 @@ const page = ref(0)
 const ids = computed(() => Object.keys(props.saved.current.ranges))
 const visible = computed(() => ids.value.slice(page.value * 10, page.value * 10 + 10))
 const data = ref<History>()
-const detail = ref<Entry>()
+const confirm = ref('')
+const selected = ref<{ id: string, at: number }>()
+const detail = computed(() => {
+  const target = selected.value
+  return target && data.value?.entries[target.id]?.find(e => e.at === target.at)
+})
+function show(id: string, entry?: Entry) {
+  if (!entry)
+    return
+  confirm.value = ''
+  selected.value = selected.value?.id === id && selected.value.at === entry.at ? undefined : { id, at: entry.at }
+}
+function ask(id: string) {
+  selected.value = undefined
+  confirm.value = confirm.value === id ? '' : id
+}
+function timestamp(at: number) {
+  const day = new Date(at)
+  return `${day.getMonth() + 1} 月 ${day.getDate()} 日 ${time(at)}`
+}
 const manual = ref<Method>('candy')
 const pending = ref('')
-const confirm = ref('')
 const error = ref('')
 
 let seq = 0
@@ -39,7 +57,7 @@ watch(visible, (next, prev) => {
   if (page.value > 0 && !next.length)
     page.value = 0
   data.value = undefined
-  detail.value = undefined
+  selected.value = undefined
   confirm.value = ''
   void refresh()
 }, { immediate: true })
@@ -68,7 +86,8 @@ async function run(id: string) {
   emit('busy', true)
   confirm.value = ''
   try {
-    detail.value = await manager.inspect(props.saved.revision, id, manual.value)
+    const entry = await manager.inspect(props.saved.revision, id, manual.value)
+    selected.value = { id, at: entry.at }
     await refresh()
   }
   catch (e) {
@@ -104,17 +123,39 @@ async function run(id: string) {
             <span v-for="i in [24, 18, 12, 6, 0]" :key="i">{{ time(data.at - i * hour) }}</span>
           </div><span>操作</span>
         </div>
-        <div v-for="row in rows" :key="row.id" class="track">
-          <span class="name" :title="row.id">{{ names[row.id] || row.id }}</span>
-          <div class="cells">
-            <button v-for="(cell, i) in row.cells" :key="i" class="cell" :disabled="!cell" :class="cell?.status || 'empty'" :title="cell ? `${time(cell.at)} ${labels[cell.method]} · ${cell.note}` : '暂无记录'" :aria-label="cell ? time(cell.at) + outcomes[cell.status] : '无记录'" @click="detail = cell">
-              {{ cell ? ({ miss: '×', unknown: '?', error: '!', pass: '', running: '…', skipped: '–' })[cell.status] : '' }}
+        <template v-for="row in rows" :key="row.id">
+          <div class="track">
+            <span class="name" :title="row.id">{{ names[row.id] || row.id }}</span>
+            <div class="cells">
+              <button v-for="(cell, i) in row.cells" :key="i" class="cell" :disabled="!cell" :class="cell?.status || 'empty'" :title="cell ? `${time(cell.at)} ${labels[cell.method]} · ${cell.note}` : '暂无记录'" :aria-label="cell ? `${names[row.id] || row.id} ${timestamp(cell.at)} ${labels[cell.method]} ${outcomes[cell.status]}` : '无记录'" :aria-pressed="!!cell && selected?.id === row.id && selected.at === cell.at" @click="show(row.id, cell)">
+                {{ cell ? ({ miss: '×', unknown: '?', error: '!', pass: '', running: '…', skipped: '–' })[cell.status] : '' }}
+              </button>
+            </div>
+            <button class="action" :disabled="!!row.reason || !!pending" :aria-expanded="confirm === row.id" @click="ask(row.id)">
+              {{ pending === row.id ? '检测中' : row.reason || '检测' }}
             </button>
           </div>
-          <button class="action" :disabled="!!row.reason || !!pending" @click="confirm = row.id">
-            {{ pending === row.id ? '检测中' : row.reason || '检测' }}
-          </button>
-        </div>
+
+          <div v-if="confirm === row.id" class="line hint">
+            <span>使用已保存的 Key 检测 {{ names[row.id] || row.id }} · {{ labels[manual] }}，将消耗{{ manual === 'fingerprint' ? '最多 3 次模型请求' : ' 1 次模型请求' }}，并进入 60 分钟冷却。</span>
+            <div class="actions">
+              <button @click="confirm = ''">
+                取消
+              </button><button class="save" @click="run(row.id)">
+                确认执行
+              </button>
+            </div>
+          </div>
+          <div v-if="selected?.id === row.id && detail" class="note detail" role="status">
+            <div class="line">
+              <b>{{ names[row.id] || row.id }} · {{ timestamp(detail.at) }} · {{ labels[detail.method] }} · {{ outcomes[detail.status] }}</b><button @click="selected = undefined">
+                收起
+              </button>
+            </div>
+            <p>{{ detail.note }}</p>
+            <small>{{ detail.model }} / {{ detail.effort || '默认' }} · {{ detail.manual ? '手动' : '自动' }} · {{ detail.elapsed }} ms · 输入 {{ detail.usage.input_tokens ?? '—' }} / 输出 {{ detail.usage.output_tokens ?? '—' }} · {{ detail.version }}</small>
+          </div>
+        </template>
       </div>
       <p v-else-if="!error">
         正在载入记录…
@@ -125,16 +166,6 @@ async function run(id: string) {
         </button>{{ page + 1 }} / {{ Math.ceil(ids.length / 10) }}<button :disabled="(page + 1) * 10 >= ids.length || !!pending" @click="page++">
           下一页
         </button>
-      </div>
-      <div v-if="confirm" class="line hint">
-        <span>用已保存的 Key 检测 {{ names[confirm] || confirm }} · {{ labels[manual] }}。将消耗{{ manual === 'fingerprint' ? '最多 3 次模型请求' : ' 1 次模型请求' }}，并进入 60 分钟冷却。</span><button @click="confirm = ''">
-          取消
-        </button><button @click="run(confirm)">
-          确认执行
-        </button>
-      </div>
-      <div v-if="detail" class="note">
-        <b>{{ time(detail.at) }} · {{ labels[detail.method] }} · {{ outcomes[detail.status] }}</b><p>{{ detail.note }}</p><small>{{ detail.model }} / {{ detail.effort || '默认' }} · {{ detail.manual ? '手动' : '自动' }} · {{ detail.elapsed }} ms · 输入 {{ detail.usage.input_tokens ?? '—' }} / 输出 {{ detail.usage.output_tokens ?? '—' }} · {{ detail.version }}</small>
       </div>
       <p class="muted">
         每格 1 小时，点有颜色的格子查看记录。指纹仅反映与参考样本的相似程度，单次结果不能证明模型身份。
@@ -148,3 +179,18 @@ async function run(id: string) {
     </p>
   </section>
 </template>
+
+<style scoped>
+.cell[aria-pressed='true'] {
+  outline: 2px solid var(--fg);
+  outline-offset: 1px;
+}
+.timeline .detail {
+  margin: 0;
+  color: var(--fg);
+}
+.detail button {
+  font-size: 12px;
+  padding: 3px 9px;
+}
+</style>
