@@ -1,0 +1,55 @@
+{
+  "manifestVersion": 2,
+  "publisher": "myylw",
+  "name": "codex-manager",
+  "displayName": "Codex 账号管家",
+  "version": "0.1.0",
+  "author": "myylw",
+  "description": "为 OpenAI 账号安排轮休，按账号查看模型巡检记录",
+  "license": "MIT",
+  "engines": {
+    "codex-proxy-rs": ">=3.70.0, <4.0.0"
+  },
+  "main": "bin/cpr-codex-manager",
+  "runtime": "trustedProcess",
+  "contributes": {
+    "management": {
+      "version": 2
+    },
+    "scheduler": {
+      "version": 4
+    },
+    "maintenance": {
+      "version": 1
+    }
+  },
+  "configurationSchema": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "resources": {
+    "web/index.html": "text/html",
+    "web/app.js": "text/javascript",
+    "web/app.css": "text/css",
+    "legal/LICENSE.txt": "text/plain",
+    "legal/fingerprint-MIT.txt": "text/plain",
+    "legal/cpa-plugin-MIT.txt": "text/plain",
+    "legal/lm-detector-MIT.txt": "text/plain",
+    "legal/codex-proxy-plugins-Apache-2.0.txt": "text/plain",
+    "legal/NOTICE.md": "text/plain"
+  },
+  "state": [
+    {
+      "namespace": "manager",
+      "schemaVersion": 1,
+      "schema": {
+        "type": "object"
+      },
+      "maximumRecords": 10000,
+      "maximumBytes": 16777216,
+      "maximumValueBytes": 262144,
+      "migratesFrom": []
+    }
+  ]
+}

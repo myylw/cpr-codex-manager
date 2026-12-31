@@ -1,0 +1,74 @@
+import request from '../request'
+
+export const styles = [{ id: 'capacity', name: '多号优先', hours: 4 }, { id: 'balanced', name: '平衡', hours: 8 }, { id: 'rest', name: '休息优先', hours: 12 }] as const
+export const labels = { candy: '数字题 · 糖果', ding: '叮咚鸡', recurrence: '递推取余', digits: '排列计数', divisors: '因数个数', union: '集合容斥', fingerprint: '完整数字指纹' }
+export const outcomes = { pass: '符合预期', miss: '偏差', unknown: '证据不足', error: '请求失败', running: '检测中', skipped: '跳过' }
+export type Method = keyof typeof labels
+export interface Config {
+  rotation: boolean
+  scope: { type: 'all' } | { type: 'groups' | 'fixed', ids: string[] }
+  style: typeof styles[number]['id']
+  presetVersion: number
+  hours: number
+  minimum: number | null
+  automatic: boolean
+  interval: number
+  key: string
+  model: string
+  effort: string | null
+  methods: Method[]
+}
+interface Named { id: string, name: string, enabled: boolean }
+interface Account extends Named { groups: string[] }
+interface Summary { low: number, high: number, duration: number }
+export interface Preview extends Summary {
+  at: number
+  minimum: number
+  ranges: Record<string, [number, number][]>
+}
+export interface Overview {
+  accounts: Account[]
+  revision: number | null
+  config: Config
+  keys: Named[]
+  sync: number
+  current: Preview
+}
+export interface Draft { config: Config, revision: number | null, ids: string[], add: number, omit: string | null }
+export interface Report { preview: Preview, ids: string[], authorized: string[] | null, styles: Summary[], accounts: Account[] }
+export interface Entry {
+  at: number
+  method: Method
+  manual: boolean
+  model: string
+  effort: string | null
+  version: string
+  status: keyof typeof outcomes
+  note: string
+  elapsed: number
+  requests: number
+  usage: { input_tokens: number | null, output_tokens: number | null }
+}
+export interface History { at: number, entries: Record<string, Entry[]> }
+export const manager = {
+  overview: () => request<Overview>('overview'),
+  preview: (d: Draft) => request<Report>('preview', d),
+  save: (d: Draft) => request<{ revision: number }>('save', d),
+  history: (ids: string[]) => request<History>('history', ids),
+  inspect: (revision: number, id: string, method: Method) => request<Entry>('inspect', { revision, id, method }),
+}
+export const hour = 3600000
+export function time(ms: number) {
+  const d = new Date(ms)
+  return [d.getHours(), d.getMinutes()].map(x => String(x).padStart(2, '0')).join(':')
+}
+export function duration(ms: number) {
+  const m = Math.round(ms / 60000)
+  return m % 60 ? `${Math.floor(m / 60)} 时 ${m % 60} 分` : `${m / 60} 小时`
+}
+export function seats(s: Summary) {
+  return s.low === s.high ? String(s.low) : `${s.low}–${s.high}`
+}
+export function total(ranges: [number, number][]) {
+  return ranges.reduce((s, [a, b]) => s + b - a, 0)
+}

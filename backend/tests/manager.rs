@@ -1,0 +1,277 @@
+//! 通过真正的 SDK 握手、调度、管理和维护 RPC 验证插件，全程不访问上游。
+mod support;
+use gateway_plugin_sdk::{
+    ErrorCode, PluginFault, Stage,
+    call::{
+        host::ModelEventBatch,
+        model::{CanonicalEvent, ExecutionEvent, FinishReason},
+    },
+};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use support::{CallbackReply, Peer, result};
+#[derive(Default)]
+struct Fake {
+    state: HashMap<String, (u64, Value)>,
+    ids: Vec<String>,
+    requests: Vec<Value>,
+    closes: usize,
+    deny: bool,
+    conflict: bool,
+}
+impl Fake {
+    fn serve(&mut self, m: &str, p: &Value, b: &[u8]) -> CallbackReply {
+        let key = p["key"].as_str().unwrap_or_default().to_owned();
+        let query: Value = serde_json::from_slice(b).unwrap_or_default();
+        let payload = |v: Value| Ok((json!({}), serde_json::to_vec(&v).unwrap()));
+        let empty = |v: Value| Ok((v, vec![]));
+        match m {
+            "host.state.get" => empty(
+                json!({"record":self.state.get(&key).map(|(v,x)|json!({"value":x,"schema_version":1,"version":v}))}),
+            ),
+            "host.state.put" => {
+                let old = self.state.get(&key).map(|(v, _)| *v);
+                if p["expected_version"] != json!(old) || (self.conflict && key.starts_with("a-")) {
+                    return Err(PluginFault::new(ErrorCode::Conflict, "模拟冲突"));
+                }
+                let v = old.unwrap_or_default() + 1;
+                self.state.insert(key, (v, p["value"].clone()));
+                empty(json!({"version":v}))
+            }
+            "host.keys.list" => {
+                empty(json!({"keys":[{"id":"k","name":"测试","enabled":true}],"next_cursor":null}))
+            }
+            "host.auth.list" => empty(
+                json!({"accounts":self.ids.iter().map(|id|json!({"account_id":id,"provider_id":"openai","credential_revision":1,"name":id,"authentication_kind":"oauth","enabled":true,"credential_state":"ready","has_refresh_token":true})).collect::<Vec<_>>(),"next_cursor":null}),
+            ),
+            "host.data.accounts.list" => payload(
+                json!({"schema_version":1,"accounts":self.ids.iter().map(|id|json!({"account_id":id,"provider_id":"openai","name":id,"group_ids":["g"],"enabled":true,"updated_at_ms":0})).collect::<Vec<_>>(),"next_cursor":null}),
+            ),
+            "host.data.keys.get" => payload(
+                json!({"schema_version":1,"client_key_id":"k","enabled":true,"group_ids":["g"]}),
+            ),
+            "host.data.access.check" => payload(
+                json!({"schema_version":1,"client_key_id":"k","accounts":query["account_ids"].as_array().unwrap().iter().map(|id|json!({"account_id":id,"allowed":!self.deny})).collect::<Vec<_>>()}),
+            ),
+            "host.model.execute_stream" => {
+                assert_eq!(p["client_key_id"], "k");
+                assert_eq!(p["account_id"], "a");
+                assert!(p["previous_response_id"].is_null());
+                assert_eq!(query["store"], false);
+                self.requests.push(query);
+                empty(json!({"request_id":"r","stream":"s"}))
+            }
+            "host.model.stream_read" => {
+                let batch = ModelEventBatch {
+                    events: vec![
+                        ExecutionEvent::canonical(CanonicalEvent::TextDelta {
+                            index: 0,
+                            text: "42".into(),
+                        }),
+                        ExecutionEvent::canonical(CanonicalEvent::Completed {
+                            id: "r".into(),
+                            model: Some("test".into()),
+                            reason: FinishReason::Stop,
+                        }),
+                    ],
+                };
+                Ok((json!({"events":2,"end":true}), batch.encode().unwrap()))
+            }
+            "host.model.stream_close" => {
+                self.closes += 1;
+                empty(json!({}))
+            }
+            _ => panic!("未知回调 {m}"),
+        }
+    }
+    async fn api(&mut self, peer: &mut Peer, path: &str, data: Option<Value>) -> (u64, Value) {
+        peer.api(
+            if data.is_some() { "POST" } else { "GET" },
+            path,
+            data,
+            |m, p, b| self.serve(m, p, b),
+        )
+        .await
+    }
+    async fn tick(&mut self, peer: &mut Peer) {
+        result(
+            &peer
+                .call_with(
+                    "plugin.reconcile",
+                    Stage::Maintenance,
+                    json!({}),
+                    vec![],
+                    |m, p, b| self.serve(m, p, b),
+                )
+                .await,
+        );
+    }
+    async fn setup(&mut self, peer: &mut Peer, auto: bool) -> Value {
+        let (code, o) = self.api(peer, "overview", None).await;
+        assert_eq!(code, 200, "{o}");
+        let mut config = o["config"].clone();
+        config["rotation"] = json!(true);
+        config["automatic"] = json!(auto);
+        config["model"] = json!("test");
+        config["key"] = json!("k");
+        let draft = json!({"revision":null,"config":config,"ids":self.ids});
+        let (code, preview) = self.api(peer, "preview", Some(draft.clone())).await;
+        assert_eq!(code, 200, "{preview}");
+        assert_eq!(preview["ids"], json!(self.ids));
+        assert!(self.state.is_empty());
+        let (code, response) = self.api(peer, "save", Some(draft.clone())).await;
+        assert_eq!(code, 200, "{response}");
+        assert_eq!(response["revision"], 1);
+        draft
+    }
+}
+#[tokio::test]
+async fn preview_cas_and_dynamic_roster() {
+    let mut p = Peer::start().await;
+    let mut h = Fake {
+        ids: vec!["a".into(), "b".into(), "c".into()],
+        ..Fake::default()
+    };
+    let draft = h.setup(&mut p, false).await;
+    assert_eq!(h.api(&mut p, "save", Some(draft)).await.0, 409);
+    let candidates:Vec<_>=h.ids.iter().map(|id|json!({"account_id":id,"role":"ordinary","session_bound":false,"available":true,"weight":1,"in_flight":0,"maximum_concurrency":2})).collect();
+    let r = p
+        .call_with(
+            "policy.schedule_account",
+            Stage::Scheduling,
+            json!({"provider":"openai","request_id":"r","attempt_index":0,"candidates":candidates}),
+            vec![],
+            |m, v, b| h.serve(m, v, b),
+        )
+        .await;
+    assert_eq!(
+        result(&r)["exclude_account_ids"].as_array().unwrap().len(),
+        1
+    );
+    h.ids.push("d".into());
+    h.tick(&mut p).await;
+    assert!(h.state["plan"].1["rows"].get("d").is_some());
+    assert!(h.requests.is_empty());
+}
+#[tokio::test]
+async fn shared_cooldown_survives_restart_and_wrong_answer_does_not_reschedule() {
+    let mut p = Peer::start().await;
+    let mut h = Fake {
+        ids: vec!["a".into()],
+        ..Fake::default()
+    };
+    h.setup(&mut p, true).await;
+    let before = h.state["plan"].clone();
+    h.tick(&mut p).await;
+    assert_eq!(h.requests.len(), 1);
+    assert_eq!(h.closes, 1);
+    drop(p);
+    let mut p = Peer::start().await;
+    h.tick(&mut p).await;
+    let manual = json!({"revision":1,"id":"a","method":"fingerprint"});
+    assert_eq!(h.api(&mut p, "inspect", Some(manual)).await.0, 409);
+    let (_, v) = h.api(&mut p, "history", Some(json!(["a"]))).await;
+    assert_eq!(v["entries"]["a"][0]["status"], "miss");
+    assert_eq!(h.state["plan"], before);
+    assert_eq!(h.requests.len(), 1);
+}
+#[tokio::test]
+async fn no_dispatch_after_denial_or_lost_claim() {
+    let mut p = Peer::start().await;
+    let mut h = Fake {
+        ids: vec!["a".into()],
+        ..Fake::default()
+    };
+    h.setup(&mut p, true).await;
+    h.deny = true;
+    h.tick(&mut p).await;
+    h.deny = false;
+    h.conflict = true;
+    h.tick(&mut p).await;
+    assert!(h.requests.is_empty());
+}
+#[tokio::test]
+async fn fingerprint_is_three_distinct_sessions_no_retry() {
+    let mut p = Peer::start().await;
+    let mut h = Fake {
+        ids: vec!["a".into()],
+        ..Fake::default()
+    };
+    h.setup(&mut p, false).await;
+    let manual = json!({"revision":1,"id":"a","method":"fingerprint"});
+    let (code, e) = h.api(&mut p, "inspect", Some(manual)).await;
+    assert_eq!(code, 200, "{e}");
+    assert_eq!(e["status"], "unknown");
+    assert_eq!(h.closes, 3);
+    assert_eq!(h.requests.len(), 3);
+    assert_ne!(
+        h.requests[0]["prompt_cache_key"],
+        h.requests[1]["prompt_cache_key"]
+    );
+}
+
+#[tokio::test]
+async fn binary_registers_and_stops_over_stdio() {
+    use gateway_plugin_sdk::{
+        CallContext, Frame, Message, PROTOCOL_VERSION,
+        call::registration::Registration,
+        client::{read_frame, write_frame},
+    };
+    use std::{process::Stdio, time::Duration};
+    let binary = std::env::var_os("CPR_TEST_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_cpr-codex-manager").into());
+    let mut child = tokio::process::Command::new(binary)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        write_frame(&mut input, &support::hello(PROTOCOL_VERSION, json!({})))
+            .await
+            .unwrap();
+        let ready = read_frame(&mut output).await.unwrap();
+        assert!(matches!(
+            ready.message,
+            Message::Ready {
+                protocol_version: PROTOCOL_VERSION,
+                ..
+            }
+        ));
+        let call = Frame::control(Message::Call {
+            id: 1,
+            method: "plugin.register".into(),
+            context: CallContext {
+                request: None,
+                call_id: 1,
+                instance_id: "test-instance".into(),
+                generation: 1,
+                incarnation: "test-session".into(),
+                stage: Stage::Registration,
+                timeout_ms: 5000,
+                resource_stream: false,
+                resource_scope_id: "test-scope".into(),
+                request_id: None,
+                attempt_id: None,
+                account_id: None,
+                credential_revision: None,
+            },
+            params: json!({}),
+        });
+        write_frame(&mut input, &call).await.unwrap();
+        let frame = read_frame(&mut output).await.unwrap();
+        let reg: Registration = serde_json::from_value(result(&frame).clone()).unwrap();
+        assert_eq!(
+            reg.contributes,
+            cpr_codex_manager::manifest().unwrap().contributes
+        );
+        write_frame(&mut input, &Frame::control(Message::Shutdown))
+            .await
+            .unwrap();
+        assert!(child.wait().await.unwrap().success());
+    })
+    .await
+    .expect("插件握手或关闭超时");
+}

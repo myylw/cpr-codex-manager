@@ -1,0 +1,31 @@
+[package]
+name = "cpr-codex-manager"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "MIT"
+publish = false
+
+[dependencies]
+gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "e110812fe1b6726459ce709ec11e7cb4f59c9643", features = ["io"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.150", features = ["preserve_order"] }
+tokio = { version = "1.52.3", features = ["io-std", "macros", "rt", "sync", "time"] }
+futures-util = "0.3"
+regex = "1.12"
+sha2 = "0.10"
+uuid = { version = "1.18", features = ["v4", "v5", "v7", "serde"] }
+rand = "0.9"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+
+[dev-dependencies]
+tokio = { version = "1.52.3", features = ["io-util", "process", "test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+strip = "symbols"
+codegen-units = 1
+lto = "thin"

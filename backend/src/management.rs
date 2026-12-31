@@ -1,0 +1,234 @@
+use crate::{
+    host::{self, Account},
+    inspection::{self, Sync},
+    model::Method,
+    policy::{Config, LIMIT, Plan},
+};
+use gateway_plugin_sdk::{
+    ErrorCode, PluginFault,
+    call::management::{
+        ManagementPage, ManagementRegistration, ManagementRequest, ManagementResource,
+        ManagementResponse, ManagementRoute,
+    },
+    client::{TypedCall, TypedReply},
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+const JSON: &str = "application/json";
+pub fn registration() -> ManagementRegistration {
+    ManagementRegistration {
+        routes: [
+            ("GET", "overview"),
+            ("POST", "preview"),
+            ("POST", "save"),
+            ("POST", "history"),
+            ("POST", "inspect"),
+        ]
+        .into_iter()
+        .map(|(method, path)| ManagementRoute {
+            method: method.into(),
+            path: path.into(),
+            request_content_types: if method == "POST" {
+                vec![JSON.into()]
+            } else {
+                vec![]
+            },
+            response_content_types: vec![JSON.into()],
+        })
+        .collect(),
+        resources: ["web/index.html", "web/app.js", "web/app.css"]
+            .into_iter()
+            .map(|p| ManagementResource {
+                path: p.into(),
+                public: false,
+            })
+            .collect(),
+        pages: vec![ManagementPage {
+            id: "manager".into(),
+            title: "Codex 账号管家".into(),
+            description: Some("安排账号轮休，查看最近 24 小时的模型巡检记录".into()),
+            entry: "web/index.html".into(),
+            icon: None,
+        }],
+        callbacks: vec![],
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Draft {
+    revision: Option<u64>,
+    config: Config,
+    ids: BTreeSet<String>,
+    #[serde(default)]
+    add: usize,
+    #[serde(default)]
+    omit: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manual {
+    revision: u64,
+    id: String,
+    method: Method,
+}
+fn bad() -> PluginFault {
+    PluginFault::new(ErrorCode::InvalidInput, "输入无效")
+}
+fn conflict() -> PluginFault {
+    PluginFault::new(ErrorCode::Conflict, "名单或配置已更新")
+}
+fn read<T: DeserializeOwned>(b: &[u8]) -> Result<T, PluginFault> {
+    serde_json::from_slice(b).map_err(|_| bad())
+}
+
+fn simulate(
+    old: &Plan,
+    accounts: &[Account],
+    d: &Draft,
+    at: i64,
+) -> Result<(Plan, BTreeSet<String>), PluginFault> {
+    if !d.config.valid() || d.add > 100 {
+        return Err(bad());
+    }
+    let real = host::eligible(accounts, &d.config.scope);
+    let mut ids = real.clone();
+    if let Some(id) = &d.omit {
+        ids.remove(id);
+    }
+    for i in 1..=d.add {
+        ids.insert(format!("+模拟账号 {i}"));
+    }
+    if ids.len() > LIMIT {
+        return Err(bad());
+    }
+    Ok((old.update(d.config.clone(), &ids, at), real))
+}
+
+async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault> {
+    let h = &call.host;
+    if !call.request.query.is_empty() {
+        return Err(bad());
+    }
+    let (old, rev) = host::get::<Plan>(h, "plan").await?;
+    match (call.request.method.as_str(), call.request.path.as_str()) {
+        ("GET", "overview") => {
+            let accounts = host::directory(h).await?;
+            let keys = host::keys(h).await?;
+            let current_plan = old.clone();
+            let current = tokio::task::spawn_blocking(move || current_plan.preview(host::now()))
+                .await
+                .map_err(|_| host::invalid())?;
+            let (sync, _) = host::get::<Sync>(h, "sync").await?;
+            Ok(
+                json!({"revision":rev,"config":old.config,"accounts":accounts,"keys":keys,"sync":sync.at,"current":current}),
+            )
+        }
+        ("POST", "preview" | "save") => {
+            let d: Draft = read(&call.payload)?;
+            if d.revision != rev {
+                return Err(conflict());
+            }
+            let save = call.request.path == "save";
+            if save && (d.add != 0 || d.omit.is_some()) {
+                return Err(bad());
+            }
+            let accounts = host::directory(h).await?;
+            let at = host::now();
+            let (plan, real) = simulate(&old, &accounts, &d, at)?;
+            let auth =
+                host::authorized(h, &d.config, &real.iter().cloned().collect::<Vec<_>>()).await;
+            if save {
+                if real != d.ids {
+                    return Err(conflict());
+                }
+                if d.config.automatic && !real.is_empty() && auth?.is_empty() {
+                    return Err(PluginFault::new(
+                        ErrorCode::PermissionDenied,
+                        "巡检范围未授权",
+                    ));
+                }
+                let revision = host::put(h, "plan", &plan, rev).await?;
+                Ok(json!({"revision":revision}))
+            } else {
+                // 大名单的时间线计算不能占用 SDK 的异步会话线程。
+                tokio::task::spawn_blocking(move||{
+                let active = plan.preview(at);
+                let styles = [4, 8, 12].map(|hours| {
+                    let mut c = plan.config.clone();
+                    c.hours = hours;
+                    c.minimum = None;
+                    let p = old
+                        .update(c, &plan.rows.keys().cloned().collect(), at)
+                        .preview(at);
+                    json!({"low":p.low,"high":p.high,"duration":p.duration})
+                });
+                Ok(
+                    json!({"preview":active,"ids":real,"authorized":auth.ok(),"styles":styles,"accounts":accounts}),
+                )
+                }).await.map_err(|_|host::invalid())?
+            }
+        }
+        ("POST", "history") => {
+            let ids: Vec<String> = read(&call.payload)?;
+            if ids.len() > 20 {
+                return Err(bad());
+            }
+            let mut data = BTreeMap::new();
+            for id in ids {
+                if !old.rows.contains_key(&id) {
+                    continue;
+                }
+                data.insert(id.clone(), inspection::history(h, &id).await?);
+            }
+            Ok(json!({"at":host::now(),"entries":data}))
+        }
+        ("POST", "inspect") => {
+            let m: Manual = read(&call.payload)?;
+            if rev != Some(m.revision) || !old.rows.contains_key(&m.id) {
+                return Err(conflict());
+            }
+            if !host::eligible(&host::directory(h).await?, &old.config.scope).contains(&m.id) {
+                return Err(conflict());
+            }
+            let e = inspection::inspect(h, &old, rev, &m.id, Some(m.method), &call.cancellation)
+                .await?;
+            Ok(json!(e))
+        }
+        _ => Err(bad()),
+    }
+}
+pub async fn handle(
+    call: TypedCall<ManagementRequest>,
+) -> Result<TypedReply<ManagementResponse>, PluginFault> {
+    let (status, body) = match route(&call).await {
+        Ok(v) => (200, v),
+        Err(e) => {
+            let (code, msg) = match e.code {
+                ErrorCode::Cancelled => return Err(e),
+                ErrorCode::PermissionDenied => {
+                    (403, "请确认执行 Key 已启用，并有权访问所选账号和模型")
+                }
+                ErrorCode::InvalidInput => {
+                    (400, "请检查休息时长、值班人数、巡检间隔、模型和检测方法")
+                }
+                ErrorCode::Conflict if call.request.path == "inspect" => {
+                    (409, "账号正在休息、冷却中或名单已变更，请刷新后查看")
+                }
+                ErrorCode::Conflict => (409, "名单或配置已变化，请刷新并重新预览"),
+                ErrorCode::Capacity => (
+                    413,
+                    "目录或状态超出容量，首版支持最多 500 个 OpenAI OAuth 账号",
+                ),
+                _ => (502, "无法确认宿主数据或执行结果，请刷新后查看"),
+            };
+            (code, json!({"error":{"message":msg}}))
+        }
+    };
+    Ok(TypedReply::new(ManagementResponse {
+        status,
+        content_type: JSON.into(),
+        headers: vec![],
+    })
+    .with_payload(serde_json::to_vec(&body).map_err(|_| host::invalid())?))
+}

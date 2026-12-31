@@ -1,0 +1,272 @@
+<script setup lang="ts">
+import type { Config, Draft, Overview, Report } from './api/modules/manager'
+import { ZButton, ZConfigProvider } from '@codex-proxy/ui'
+import { zhHans } from '@codex-proxy/ui/locale'
+import { Activity, Check, Clock3, RefreshCw } from '@lucide/vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { duration, hour, labels, manager, seats, styles, time, total } from './api/modules/manager'
+import History from './components/History.vue'
+import Timeline from './components/Timeline.vue'
+
+const stale = ref(false)
+const saved = ref<Overview>()
+const config = ref<Config>()
+const report = ref<Report>()
+const tab = ref<'rotation' | 'check'>('rotation')
+const error = ref('')
+const info = ref('')
+const pending = ref(false)
+const busy = ref(false)
+const checking = ref(false)
+const add = ref(0)
+const omit = ref<string | null>(null)
+const simulation = computed(() => !!add.value || !!omit.value)
+const dirty = computed(() => JSON.stringify(config.value) !== JSON.stringify(saved.value?.config))
+const accounts = computed(() => report.value?.accounts ?? saved.value?.accounts ?? [])
+const names = computed(() => Object.fromEntries(accounts.value.map(a => [a.id, a.name || a.id])))
+const groups = computed(() => Array.from(new Set(accounts.value.flatMap(a => a.groups))).sort())
+const inactive = computed(() => accounts.value.filter(a => !a.enabled).length)
+const invalid = computed(() => {
+  const c = config.value
+  if (!c)
+    return ''
+  if (c.minimum !== null && (!Number.isInteger(c.minimum) || c.minimum < 1 || c.minimum > 500))
+    return '至少值班人数应为 1 至 500 的整数'
+  if (!Number.isInteger(c.interval) || c.interval < 1 || c.interval > 168)
+    return '请填写 1 至 168 之间的整数小时'
+  if (c.automatic && (!c.key || !c.model || !c.methods.length))
+    return '自动巡检需要执行 Key、上游模型和至少一种检测方法'
+  if (!Number.isInteger(add.value) || add.value < 0 || add.value > 100)
+    return '模拟增加数量应为 0 至 100 的整数'
+  return ''
+})
+const estimated = computed(() => {
+  const r = report.value
+  const c = config.value
+  if (!r || !c?.automatic || !r.authorized)
+    return 0
+  return r.authorized.reduce((sum, id) => {
+    const off = c.rotation ? total(r.preview.ranges[id] ?? []) : 0
+    return sum + (24 - off / hour) / c.interval
+  }, 0)
+})
+function setStyle(s: typeof styles[number]) {
+  if (config.value)
+    Object.assign(config.value, { style: s.id, hours: s.hours, minimum: null })
+}
+function selectScope(e: Event) {
+  const type = (e.target as HTMLSelectElement).value
+  if (config.value)
+    config.value.scope = type === 'all' ? { type } : { type: type === 'groups' ? 'groups' : 'fixed', ids: [] }
+  reset()
+}
+function reset() {
+  add.value = 0
+  omit.value = null
+}
+let generation = 0
+let timer: number | undefined
+function draft(): Draft {
+  return { config: config.value!, revision: saved.value!.revision, ids: report.value?.ids ?? [], add: add.value, omit: omit.value }
+}
+watch([config, add, omit], () => {
+  const n = ++generation
+  info.value = ''
+  error.value = ''
+  window.clearTimeout(timer)
+  pending.value = false
+  if (!config.value || invalid.value)
+    return
+  pending.value = true
+  timer = window.setTimeout(async () => {
+    try {
+      const r = await manager.preview(draft())
+      if (n === generation)
+        report.value = r
+    }
+    catch (e) {
+      if (n === generation)
+        error.value = String(e)
+    }
+    finally {
+      if (n === generation)
+        pending.value = false
+    }
+  }, 180)
+}, { deep: true, flush: 'sync' })
+onUnmounted(() => window.clearTimeout(timer))
+async function load(save = false) {
+  busy.value = true
+  error.value = ''
+  info.value = ''
+  try {
+    if (save)
+      await manager.save(draft())
+    const data = await manager.overview()
+    report.value = undefined
+    stale.value = false
+    saved.value = data
+    reset()
+    config.value = JSON.parse(JSON.stringify(data.config))
+    if (save)
+      info.value = '已保存，新的设置已生效'
+  }
+  catch (e) {
+    error.value = String(e)
+  }
+  finally {
+    busy.value = false
+  }
+}
+// 只在没有草稿时跟随后台维护，避免覆盖正在调整的设置。
+let polling = false
+const refreshable = () => saved.value && !dirty.value && !simulation.value && !busy.value && !pending.value && !checking.value && !document.hidden
+const poll = window.setInterval(async () => {
+  if (!refreshable() || polling)
+    return
+  polling = true
+  const marker = generation
+  try {
+    const latest = await manager.overview()
+    if (!refreshable() || generation !== marker)
+      return
+    const preview = await manager.preview({ config: latest.config, revision: latest.revision, ids: [], add: 0, omit: null })
+    if (!refreshable() || generation !== marker)
+      return
+    stale.value = false
+    if (JSON.stringify(latest.config) !== JSON.stringify(saved.value?.config)) {
+      saved.value = latest
+      config.value = JSON.parse(JSON.stringify(latest.config))
+    }
+    else {
+      saved.value = latest
+    }
+    report.value = preview
+  }
+  catch {
+    stale.value = true
+  }
+  finally {
+    polling = false
+  }
+}, 60000)
+onUnmounted(() => window.clearInterval(poll))
+onMounted(() => void load())
+</script>
+
+<template>
+  <ZConfigProvider :locale="zhHans">
+    <main>
+      <header class="line">
+        <nav>
+          <button :class="{ chosen: tab === 'rotation' }" @click="tab = 'rotation'">
+            <Clock3 :size="16" />智能轮休
+          </button>
+          <button :class="{ chosen: tab === 'check' }" @click="tab = 'check'">
+            <Activity :size="16" />模型巡检
+          </button>
+        </nav>
+        <div class="actions">
+          <small v-if="saved">{{ simulation ? '退出模拟后才能保存' : dirty ? '有未保存的修改' : saved.sync ? `最近维护 ${time(saved.sync)}` : '尚无维护记录' }}</small>
+          <ZButton :disabled="busy || checking" @click="load()">
+            <RefreshCw :size="14" />{{ dirty ? '放弃修改' : '刷新' }}
+          </ZButton>
+          <ZButton class="save" type="primary" :disabled="busy || checking || !report || pending || !!invalid || !!error || simulation" @click="load(true)">
+            保存设置
+          </ZButton>
+        </div>
+      </header>
+      <div v-if="error || invalid" class="hint" role="alert">
+        {{ error || invalid }}
+      </div>
+      <p v-if="stale" class="hint">
+        自动刷新失败，正在显示上次获取的排班。
+      </p>
+      <p v-if="info" class="positive" role="status">
+        {{ info }}
+      </p>
+      <fieldset v-if="config && saved" :disabled="busy || checking">
+        <section>
+          <div class="line">
+            <label for="cm-scope">
+              <b>账号范围</b>
+              <select id="cm-scope" :value="config.scope.type" @change="selectScope">
+                <option value="all">全部 OpenAI OAuth 账号</option><option value="groups">按分组跟随</option><option value="fixed">固定名单</option>
+              </select>
+            </label>
+            <small>轮休与巡检共用 · 已选 {{ report?.ids.length ?? '—' }} 个可用账号 · 目录中 {{ inactive }} 个已停用</small>
+          </div>
+          <div v-if="config.scope.type !== 'all'" class="choices">
+            <label v-for="id in config.scope.type === 'groups' ? groups : accounts.map(a => a.id)" :key="id" :for="`cm-member-${id}`">
+              <input :id="`cm-member-${id}`" v-model="config.scope.ids" type="checkbox" :value="id">{{ config.scope.type === 'groups' ? id : names[id] }}
+            </label>
+            <small v-if="!config.scope.ids.length">未选择成员，空范围不会匹配任何账号。</small>
+          </div>
+        </section>
+        <template v-if="tab === 'rotation'">
+          <section>
+            <div class="line">
+              <h2>轮休策略</h2><label for="cm-rotation"><input id="cm-rotation" v-model="config.rotation" type="checkbox" class="switch">{{ config.rotation ? '启用轮休' : '轮休关闭' }}</label>
+            </div>
+            <div class="cards">
+              <button v-for="(s, i) in styles" :key="s.id" :class="{ selected: config.style === s.id }" :aria-pressed="config.style === s.id" @click="setStyle(s)">
+                <span class="line"><b>{{ s.name }} <em v-if="s.id === 'balanced'">推荐</em></b><Check v-if="config.style === s.id" :size="16" /></span>
+                <strong>{{ s.hours }} 小时<small> / 每天</small></strong>
+                <small v-if="report?.styles[i]">值班 {{ seats(report.styles[i]!) }} 个 · 可排 {{ duration(report.styles[i]!.duration) }}</small>
+                <small v-if="config.style === s.id && (config.hours !== s.hours || config.minimum !== null)">已微调 · 点此恢复</small>
+              </button>
+            </div>
+            <div class="controls">
+              <label for="cm-hours">每号休息目标 <input id="cm-hours" v-model.number="config.hours" type="range" min="0" max="16" step="1"><b>{{ config.hours }} 小时</b></label>
+              <label for="cm-mode">至少值班<select id="cm-mode" :value="config.minimum === null ? 'auto' : 'manual'" @change="config.minimum = ($event.target as HTMLSelectElement).value === 'auto' ? null : Math.max(1, report?.preview.minimum ?? 1)"><option value="auto">自动跟随人数</option><option value="manual">手动指定</option></select></label>
+              <label v-if="config.minimum !== null" for="cm-minimum"><input id="cm-minimum" v-model.number="config.minimum" aria-label="最低人数" type="number" min="1" max="500"> 个账号</label>
+            </div>
+          </section>
+          <section :aria-busy="pending">
+            <Timeline v-if="report" :p="report.preview" :names="names" :target="config.hours" :active="config.rotation" :simulated="simulation" />
+            <p v-else-if="pending">
+              正在计算排班…
+            </p>
+            <p v-if="dirty && saved.revision" class="muted">
+              已保存方案 · {{ saved.config.rotation ? `值班 ${seats(saved.current)} 个，每号休息 ${duration(saved.current.duration)}` : '轮休关闭' }}
+            </p>
+            <div class="controls simulate">
+              <b>名单试算</b>
+              <label for="cm-add">增加 <input id="cm-add" v-model.number="add" type="number" min="0" max="100"> 个账号</label>
+              <label for="cm-omit">临时移出<select id="cm-omit" v-model="omit"><option :value="null">无</option><option v-for="id in report?.ids" :key="id" :value="id">{{ names[id] }}</option></select></label>
+              <button v-if="simulation" @click="reset">
+                退出模拟
+              </button>
+            </div>
+          </section>
+        </template>
+        <section v-else>
+          <div class="line">
+            <h2>检测设置</h2><label for="cm-automatic"><input id="cm-automatic" v-model="config.automatic" class="switch" type="checkbox">{{ config.automatic ? '自动巡检开启' : '自动巡检关闭' }}</label>
+          </div>
+          <div class="controls">
+            <label for="cm-key">执行 Key<select id="cm-key" v-model="config.key"><option value="">请选择</option><option v-for="k in saved.keys" :key="k.id" :value="k.id" :disabled="!k.enabled">{{ k.name }}{{ k.enabled ? '' : ' · 已停用' }}</option></select></label>
+            <label for="cm-model">上游模型<input id="cm-model" v-model.trim="config.model" placeholder="填写模型 ID" maxlength="128"></label>
+            <label for="cm-effort">推理强度<select id="cm-effort" v-model="config.effort"><option :value="null">默认</option><option v-for="v in ['low', 'medium', 'high', 'xhigh', 'max']" :key="v">{{ v }}</option></select></label>
+            <label for="cm-interval">每 <input id="cm-interval" v-model.number="config.interval" type="number" min="1" max="168"> 小时</label>
+          </div>
+          <div class="choices">
+            <template v-for="(name, id) in labels" :key="id">
+              <label v-if="id !== 'fingerprint'" :for="`cm-method-${id}`"><input :id="`cm-method-${id}`" v-model="config.methods" type="checkbox" :value="id">{{ name }}</label>
+            </template>
+          </div>
+          <p class="muted">
+            每号轮流抽取已选题目，每次 1 题。休息时跳过，答错或超时均不重试。手动和自动共享 60 分钟冷却，结果不改变排班。
+          </p>
+          <div v-if="report && config.key && config.model" class="note">
+            {{ report.authorized ? `Key 已授权 ${report.authorized.length} / ${report.ids.length} 个账号` : '暂时无法核验权限' }}<span v-if="config.automatic && report.authorized"> · 预计每天约 {{ Math.round(estimated) }} 次轻量请求（按值班时长估算）</span>
+          </div>
+        </section>
+      </fieldset>
+      <p v-else-if="busy">
+        正在读取账号目录…
+      </p>
+      <History v-if="saved && tab === 'check'" :saved="saved" :names="names" :dirty="dirty || busy || pending || simulation" :authorized="report?.authorized ?? null" @busy="checking = $event" />
+    </main>
+  </ZConfigProvider>
+</template>

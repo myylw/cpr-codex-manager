@@ -1,0 +1,251 @@
+//! 公开宿主回调的编解码与只读账号目录
+use gateway_plugin_sdk::{
+    ErrorCode, PluginFault,
+    call::host::{ClientKey, KeyListRequest, KeyListResult},
+    client::HostClient,
+};
+use serde::{Serialize, de::DeserializeOwned};
+
+pub async fn metadata<I: Serialize, O: DeserializeOwned>(
+    host: &HostClient,
+    method: &str,
+    input: &I,
+    payload: Vec<u8>,
+) -> Result<(O, Vec<u8>), PluginFault> {
+    let reply = host
+        .call(
+            method,
+            serde_json::to_value(input).map_err(|_| invalid())?,
+            payload,
+        )
+        .await
+        .map_err(|e| e.into_plugin_fault())?;
+    Ok((
+        serde_json::from_value(reply.result).map_err(|_| invalid())?,
+        reply.payload,
+    ))
+}
+
+pub fn invalid() -> PluginFault {
+    PluginFault::new(ErrorCode::Fault, "宿主返回了无效数据")
+}
+
+pub async fn keys(host: &HostClient) -> Result<Vec<ClientKey>, PluginFault> {
+    let mut items = Vec::new();
+    let mut cursor = None;
+    loop {
+        let (page, _): (KeyListResult, _) = metadata(
+            host,
+            "host.keys.list",
+            &KeyListRequest {
+                cursor: cursor.clone(),
+                limit: 200,
+            },
+            Vec::new(),
+        )
+        .await?;
+        items.extend(page.keys);
+        if page.next_cursor.is_none() {
+            return Ok(items);
+        }
+        if cursor == page.next_cursor || items.len() > 10000 {
+            return Err(invalid());
+        }
+        cursor = page.next_cursor;
+    }
+}
+
+use crate::policy::{Config, LIMIT, Scope};
+use gateway_plugin_sdk::call::{
+    data::{AccessQuery, AccountFactsQuery, ClientKeyFactsQuery},
+    host::{
+        AUTH_LIST, AuthListRequest, AuthListResult, STATE_GET, STATE_PUT, StateGetRequest,
+        StateGetResult, StatePutRequest, StatePutResult,
+    },
+};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub fn now() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+pub async fn get<T: Default + DeserializeOwned>(
+    h: &HostClient,
+    key: &str,
+) -> Result<(T, Option<u64>), PluginFault> {
+    let (r, _): (StateGetResult, _) = metadata(
+        h,
+        STATE_GET,
+        &StateGetRequest {
+            namespace: "manager".into(),
+            key: key.into(),
+        },
+        vec![],
+    )
+    .await?;
+    match r.record {
+        Some(row) if row.schema_version == 1 => Ok((
+            serde_json::from_value(row.value).map_err(|_| invalid())?,
+            Some(row.version),
+        )),
+        Some(_) => Err(invalid()),
+        None => Ok((T::default(), None)),
+    }
+}
+pub async fn put<T: Serialize>(
+    h: &HostClient,
+    key: &str,
+    value: &T,
+    expected_version: Option<u64>,
+) -> Result<u64, PluginFault> {
+    let (r, _): (StatePutResult, _) = metadata(
+        h,
+        STATE_PUT,
+        &StatePutRequest {
+            namespace: "manager".into(),
+            key: key.into(),
+            value: serde_json::to_value(value).map_err(|_| invalid())?,
+            expected_version,
+        },
+        vec![],
+    )
+    .await?;
+    Ok(r.version)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Account {
+    pub id: String,
+    pub name: String,
+    pub groups: Vec<String>,
+    pub enabled: bool,
+}
+
+pub fn eligible(accounts: &[Account], scope: &Scope) -> BTreeSet<String> {
+    accounts
+        .iter()
+        .filter(|a| a.enabled && scope.includes(&a.id, &a.groups))
+        .map(|a| a.id.clone())
+        .collect()
+}
+
+// auth.list 区分 OAuth 和 API Key，accounts.list 提供分组。只在两次分页完整且一致时发布名单。
+pub async fn directory(h: &HostClient) -> Result<Vec<Account>, PluginFault> {
+    let mut cursor = None;
+    let mut runtime = BTreeMap::new();
+    loop {
+        let (page, _): (AuthListResult, _) = metadata(
+            h,
+            AUTH_LIST,
+            &AuthListRequest {
+                provider_id: Some("openai".into()),
+                cursor: cursor.clone(),
+                limit: 200,
+            },
+            vec![],
+        )
+        .await?;
+        for a in page.accounts {
+            if a.provider_id != "openai"
+                || runtime
+                    .insert(a.account_id, (a.authentication_kind, a.enabled))
+                    .is_some()
+            {
+                return Err(invalid());
+            }
+        }
+        if page.next_cursor.is_none() {
+            break;
+        }
+        if cursor == page.next_cursor || runtime.len() > 10000 {
+            return Err(invalid());
+        }
+        cursor = page.next_cursor;
+    }
+    let mut accounts = Vec::new();
+    cursor = None;
+    loop {
+        let page = h
+            .account_facts(AccountFactsQuery {
+                provider_id: Some("openai".into()),
+                cursor: cursor.clone(),
+                limit: 200,
+            })
+            .await?;
+        for a in page.accounts {
+            let (kind, enabled) = runtime.remove(&a.account_id).ok_or_else(invalid)?;
+            if a.provider_id != "openai" || enabled != a.enabled {
+                return Err(invalid());
+            }
+            if kind == "oauth" {
+                accounts.push(Account {
+                    id: a.account_id,
+                    name: a
+                        .name
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(100)
+                        .collect(),
+                    enabled,
+                    groups: a.group_ids,
+                });
+            }
+        }
+        if page.next_cursor.is_none() {
+            break;
+        }
+        if cursor == page.next_cursor {
+            return Err(invalid());
+        }
+        cursor = page.next_cursor;
+    }
+    if !runtime.is_empty() {
+        return Err(invalid());
+    }
+    if accounts.len() > LIMIT {
+        return Err(PluginFault::new(ErrorCode::Capacity, "账号目录超过 500 项"));
+    }
+    accounts.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(accounts)
+}
+
+pub async fn authorized(
+    h: &HostClient,
+    c: &Config,
+    ids: &[String],
+) -> Result<BTreeSet<String>, PluginFault> {
+    if c.key.is_empty() || c.model.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let key = h
+        .key_facts(ClientKeyFactsQuery {
+            client_key_id: c.key.clone(),
+        })
+        .await?;
+    if key.client_key_id != c.key || !key.enabled {
+        return Ok(BTreeSet::new());
+    }
+    let mut allowed = BTreeSet::new();
+    for chunk in ids.chunks(200) {
+        let result = h
+            .check_access(AccessQuery {
+                client_key_id: c.key.clone(),
+                account_ids: chunk.to_vec(),
+                upstream_model: Some(c.model.clone()),
+            })
+            .await?;
+        if result.client_key_id != c.key || result.accounts.len() != chunk.len() {
+            return Err(invalid());
+        }
+        for (id, a) in chunk.iter().zip(result.accounts) {
+            if id != &a.account_id {
+                return Err(invalid());
+            }
+            if a.allowed {
+                allowed.insert(a.account_id);
+            }
+        }
+    }
+    Ok(allowed)
+}

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+target=${1:-$(rustc -vV | awk '/^host:/{print $2}')}
+case "$target" in
+    x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin) ;;
+    *) echo "不支持的宿主平台 $target" >&2; exit 2 ;;
+esac
+pnpm --dir frontend install --frozen-lockfile
+pnpm --dir frontend build
+cargo build --manifest-path backend/Cargo.toml --locked --release --target "$target"
+mkdir -p dist
+"${PLUGIN_CLI:-cpr-plugin}" package --manifest plugin.json \
+  --binary "backend/target/$target/release/cpr-codex-manager" \
+  --target "$target" --resource-map web=frontend/dist --resource-map legal=legal --output-dir dist
+python3 scripts/verify-package.py --target "$target"

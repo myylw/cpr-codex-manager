@@ -1,0 +1,428 @@
+//! 时间单位为 UTC 毫秒。预览和调度共享同一套半开区间与补位规则。
+use crate::model::{Method, ReasoningEffort};
+use gateway_plugin_sdk::call::policy::{
+    AccountScheduleCandidate as Candidate, AccountScheduleDecision as Decision,
+    AccountScheduleRole as Role,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+pub const HOUR: i64 = 3_600_000;
+pub const DAY: i64 = 24 * HOUR;
+pub const LIMIT: usize = 500;
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Style {
+    Capacity,
+    Balanced,
+    Rest,
+}
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    content = "ids",
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Scope {
+    All,
+    Groups(Vec<String>),
+    Fixed(Vec<String>),
+}
+impl Scope {
+    pub fn includes(&self, id: &str, groups: &[String]) -> bool {
+        match self {
+            Self::All => true,
+            Self::Fixed(ids) => ids.iter().any(|s| s == id),
+            Self::Groups(ids) => groups.iter().any(|g| ids.contains(g)),
+        }
+    }
+}
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Config {
+    pub rotation: bool,
+    pub scope: Scope,
+    pub style: Style,
+    pub preset_version: u8,
+    pub hours: u8,
+    pub minimum: Option<usize>,
+    pub automatic: bool,
+    pub key: String,
+    pub model: String,
+    pub effort: Option<ReasoningEffort>,
+    pub interval: u8,
+    pub methods: Vec<Method>,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            rotation: false,
+            scope: Scope::All,
+            style: Style::Balanced,
+            preset_version: 1,
+            hours: 8,
+            minimum: None,
+            automatic: false,
+            key: String::new(),
+            model: String::new(),
+            effort: None,
+            interval: 1,
+            methods: vec![Method::Candy, Method::Ding],
+        }
+    }
+}
+impl Config {
+    pub fn valid(&self) -> bool {
+        self.preset_version == 1
+            && self.hours <= 16
+            && self.minimum.is_none_or(|v| (1..=LIMIT).contains(&v))
+            && (1..=168).contains(&self.interval)
+            && self.model.len() <= 128
+            && self.key.len() <= 256
+            && self.model.trim() == self.model
+            && !self.model.chars().any(char::is_control)
+            && self.methods.len() <= 6
+            && !self.methods.contains(&Method::Fingerprint)
+            && self
+                .methods
+                .iter()
+                .enumerate()
+                .all(|(i, m)| !self.methods[..i].contains(m))
+            && (!self.automatic
+                || (!self.methods.is_empty() && !self.key.is_empty() && !self.model.is_empty()))
+            && match &self.scope {
+                Scope::All => true,
+                Scope::Fixed(ids) | Scope::Groups(ids) => {
+                    ids.len() <= LIMIT && ids.iter().all(|s| !s.is_empty() && s.len() <= 256)
+                }
+            }
+    }
+    // 返回用户所需下限和可行休息时长。人数不足时保留用户原始下限用于提示。
+    pub fn limits(&self, n: usize) -> (usize, i64) {
+        if n == 0 {
+            return (self.minimum.unwrap_or(0), 0);
+        }
+        let r = usize::from(self.hours) * 60;
+        let k = self.minimum.unwrap_or((n * (1440 - r) / 1440).max(1));
+        (k, r.min(n.saturating_sub(k) * 1440 / n) as i64 * 60_000)
+    }
+}
+#[derive(Default, Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Plan {
+    pub config: Config,
+    pub rows: BTreeMap<String, Slot>,
+}
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Slot {
+    first: i64,
+    carry: Option<(i64, i64)>,
+}
+
+impl Slot {
+    fn last(&self, at: i64) -> i64 {
+        at - (at - self.first).rem_euclid(DAY)
+    }
+    fn next(&self, at: i64) -> i64 {
+        if self.first > at {
+            self.first
+        } else {
+            self.last(at) + DAY
+        }
+    }
+    fn window(&self, at: i64, duration: i64) -> Option<(i64, i64)> {
+        if at >= self.first {
+            let s = self.last(at);
+            return (at < s + duration).then_some((s, s + duration));
+        }
+        self.carry.filter(|&(a, b)| a <= at && at < b)
+    }
+}
+impl Plan {
+    pub fn ids(&self) -> Vec<String> {
+        self.rows.keys().cloned().collect()
+    }
+    pub fn update(&self, config: Config, ids: &BTreeSet<String>, at: i64) -> Self {
+        let n = ids.len() as i64;
+        if n == 0 {
+            return Self {
+                config,
+                rows: BTreeMap::new(),
+            };
+        }
+        if self.rows.keys().eq(ids.iter()) {
+            let mut rows = self.rows.clone();
+            if config.hours != self.config.hours || config.minimum != self.config.minimum {
+                let duration = config.limits(ids.len()).1;
+                for slot in rows.values_mut() {
+                    if let Some((a, b)) = &mut slot.carry {
+                        *b = (*b).min(*a + duration)
+                    }
+                }
+            }
+            return Self { config, rows };
+        }
+        let old_duration = self.config.limits(self.rows.len()).1;
+        let mut order: Vec<_> = ids.iter().collect();
+        let stable = self.rows.is_empty() || !ids.iter().any(|id| self.rows.contains_key(id));
+        let base = if stable {
+            at.div_euclid(DAY) * DAY - DAY
+        } else if old_duration == 0 {
+            // 单号扩容或解除最低值班限制。先让原成员排休，新成员马上能接班。
+            order.sort_by_key(|id| !self.rows.contains_key(*id));
+            at
+        } else {
+            // 尚未轮到者保持相对顺序，新增成员排在他们之后，已休息者在末尾。
+            order.sort_by_key(|id| match self.rows.get(*id) {
+                Some(s) => (
+                    if s.window(at, old_duration).is_some() {
+                        2
+                    } else {
+                        0
+                    },
+                    s.next(at),
+                ),
+                None => (1, 0),
+            });
+            let latest = self
+                .rows
+                .values()
+                .filter_map(|s| {
+                    if at >= s.first {
+                        Some(s.last(at))
+                    } else {
+                        s.carry.map(|(start, _)| start)
+                    }
+                })
+                .max()
+                .unwrap_or(at);
+            (latest + DAY / n).max(at)
+        };
+        let rows = order
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let first = base + (i as i64 * DAY + n / 2) / n;
+                let carry = if stable {
+                    None
+                } else {
+                    self.rows.get(id).and_then(|s| s.window(at, old_duration))
+                };
+                (id.clone(), Slot { first, carry })
+            })
+            .collect();
+        Self { config, rows }
+    }
+    pub fn resting(&self, at: i64) -> BTreeMap<&str, i64> {
+        let (k, d) = self.config.limits(self.rows.len());
+        if d == 0 {
+            return BTreeMap::new();
+        }
+        let mut asleep: Vec<_> = self
+            .rows
+            .iter()
+            .filter_map(|(id, s)| s.window(at, d).map(|(a, b)| (a, id.as_str(), b)))
+            .collect();
+        asleep.sort_unstable();
+        asleep
+            .into_iter()
+            .take(self.rows.len().saturating_sub(k))
+            .map(|(_, id, end)| (id, end))
+            .collect()
+    }
+    pub fn schedule(&self, candidates: &[Candidate], at: i64) -> Decision {
+        if !self.config.rotation {
+            return Decision::Delegate;
+        }
+        let rest = self.resting(at);
+        let mut blocked = Vec::new();
+        let mut kept_ready = false;
+        for c in candidates {
+            if c.session_bound
+                || matches!(c.role, Role::FollowOnly | Role::Pinned)
+                || !rest.contains_key(c.account_id.as_str())
+            {
+                kept_ready |= c.available;
+            } else {
+                blocked.push(c)
+            }
+        }
+        // 正常席位全繁忙时保留最早醒来的可用候选。全员繁忙也为排队保留一个入口。
+        if !kept_ready
+            && (blocked.iter().any(|c| c.available) || blocked.len() == candidates.len())
+            && let Some((i, _)) = blocked
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, c)| (!c.available, rest[c.account_id.as_str()], &c.account_id))
+        {
+            blocked.remove(i);
+        }
+        if blocked.is_empty() {
+            Decision::Delegate
+        } else {
+            Decision::DelegateFiltered {
+                exclude_account_ids: blocked.into_iter().map(|c| c.account_id.clone()).collect(),
+            }
+        }
+    }
+    pub fn preview(&self, at: i64) -> Preview {
+        let end = at + DAY;
+        let n = self.rows.len();
+        let (minimum, duration) = self.config.limits(n);
+        let mut events = BTreeSet::from([at, end]);
+        for s in self.rows.values() {
+            let next = s.next(at);
+            events.extend([next, next + duration]);
+            if let Some((_, until)) = s.window(at, duration) {
+                events.insert(until);
+            }
+        }
+        let mut ranges: BTreeMap<_, Vec<[i64; 2]>> =
+            self.rows.keys().map(|k| (k.clone(), vec![])).collect();
+        let (mut low, mut high) = (n, 0);
+        let times: Vec<_> = events.into_iter().filter(|&v| v <= end).collect();
+        for pair in times.windows(2) {
+            let rest = self.resting(pair[0]);
+            low = low.min(n - rest.len());
+            high = high.max(n - rest.len());
+            for id in rest.keys() {
+                let list = ranges.get_mut(*id).unwrap();
+                if let Some(prev) = list.last_mut()
+                    && prev[1] == pair[0]
+                {
+                    prev[1] = pair[1]
+                } else {
+                    list.push([pair[0], pair[1]])
+                }
+            }
+        }
+        Preview {
+            at,
+            minimum,
+            duration,
+            low,
+            high,
+            ranges,
+        }
+    }
+}
+#[derive(Serialize)]
+pub struct Preview {
+    pub at: i64,
+    pub minimum: usize,
+    pub duration: i64,
+    pub low: usize,
+    pub high: usize,
+    pub ranges: BTreeMap<String, Vec<[i64; 2]>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn ids(n: usize) -> BTreeSet<String> {
+        (0..n).map(|i| format!("{i:03}")).collect()
+    }
+    fn plan(n: usize, hours: u8, minimum: Option<usize>) -> Plan {
+        Plan::default().update(
+            Config {
+                rotation: true,
+                hours,
+                minimum,
+                ..Config::default()
+            },
+            &ids(n),
+            0,
+        )
+    }
+    #[test]
+    fn all_presets_and_small_pools() {
+        for (n, r, k, min, max, actual) in [
+            (0, 8, None, 0, 0, 0),
+            (1, 12, None, 1, 1, 0),
+            (2, 12, None, 1, 1, 12),
+            (3, 4, None, 2, 3, 4),
+            (3, 8, None, 2, 2, 8),
+            (3, 12, None, 1, 2, 12),
+            (3, 12, Some(2), 2, 2, 8),
+            (4, 12, Some(2), 2, 2, 12),
+            (3, 4, Some(5), 3, 3, 0),
+        ] {
+            let p = plan(n, r, k).preview(103);
+            assert_eq!((p.low, p.high, p.duration), (min, max, actual * HOUR));
+        }
+    }
+    #[test]
+    fn forecast_matches_runtime_across_boundaries() {
+        for n in 1..=20 {
+            for r in 0..=16 {
+                for minimum in [None, Some(1), Some(n / 2 + 1), Some(n + 1)] {
+                    let plan = plan(n, r, minimum);
+                    let p = plan.preview(123456);
+                    assert!(p.low >= p.minimum.min(n));
+                    for (id, ranges) in &p.ranges {
+                        assert_eq!(ranges.iter().map(|[a, b]| b - a).sum::<i64>(), p.duration);
+                        for [a, b] in ranges {
+                            assert!(plan.resting(*a).contains_key(id.as_str()));
+                            assert!(
+                                !plan.resting(*b).contains_key(id.as_str()) || *b == p.at + DAY
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn joining_preserves_current_sleep_and_next_turn() {
+        let old = plan(3, 8, None);
+        let new = old.update(old.config.clone(), &ids(4), 10 * HOUR);
+        assert_eq!(new.resting(10 * HOUR), BTreeMap::from([("001", 16 * HOUR)]));
+        assert_eq!(new.resting(14 * HOUR).len(), 2);
+        assert!(new.resting(16 * HOUR).contains_key("002"));
+        assert!(new.resting(26 * HOUR).contains_key("003"));
+        assert_eq!(new.update(new.config.clone(), &ids(4), 20 * HOUR), new);
+    }
+    fn candidate(id: &str) -> Candidate {
+        serde_json::from_value(serde_json::json!({"account_id":id,"session_bound":false,"role":"ordinary","available":true,"weight":1,"in_flight":0,"maximum_concurrency":5})).unwrap()
+    }
+    #[test]
+    fn scheduling_never_takes_over_existing_sessions_or_empties_a_pool() {
+        let p = plan(3, 8, None);
+        let rest = candidate("000");
+        let mut ready = candidate("unknown");
+        assert_eq!(
+            p.schedule(std::slice::from_ref(&rest), 0),
+            Decision::Delegate
+        );
+        assert_eq!(
+            p.schedule(&[rest.clone(), ready.clone()], 0),
+            Decision::DelegateFiltered {
+                exclude_account_ids: vec!["000".into()]
+            }
+        );
+        for role in [Role::Pinned, Role::FollowOnly, Role::Preferred] {
+            let c = Candidate {
+                role,
+                session_bound: role == Role::Preferred,
+                ..rest.clone()
+            };
+            assert_eq!(p.schedule(&[c, ready.clone()], 0), Decision::Delegate);
+        }
+        ready.available = false;
+        assert_eq!(p.schedule(&[rest, ready], 0), Decision::Delegate);
+    }
+    #[test]
+    fn single_account_expansion_makes_new_member_ready() {
+        let old = plan(1, 12, None);
+        let members = BTreeSet::from(["000".into(), "new".into()]);
+        let new = old.update(old.config.clone(), &members, 14 * HOUR);
+        assert_eq!(new.resting(14 * HOUR), BTreeMap::from([("000", 26 * HOUR)]));
+        assert_eq!(new.resting(26 * HOUR), BTreeMap::from([("new", 38 * HOUR)]));
+    }
+    #[test]
+    fn empty_scope_is_not_all() {
+        assert!(!Scope::Groups(vec![]).includes("aa", &[]));
+        assert!(!Scope::Fixed(vec![]).includes("aa", &["gg".into()]));
+        assert!(Scope::Groups(vec!["gg".into()]).includes("aa", &["gg".into()]));
+    }
+}
