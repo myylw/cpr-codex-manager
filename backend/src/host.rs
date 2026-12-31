@@ -135,17 +135,24 @@ pub async fn directory(h: &HostClient) -> Result<Vec<Account>, PluginFault> {
     let mut cursor = None;
     let mut runtime = BTreeMap::new();
     loop {
-        let (page, _): (AuthListResult, _) = metadata(
-            h,
-            AUTH_LIST,
-            &AuthListRequest {
-                provider_id: Some("openai".into()),
-                cursor: cursor.clone(),
-                limit: 200,
-            },
-            vec![],
-        )
-        .await?;
+        // host.auth.* 将请求与响应编码在二进制载荷里，控制参数必须为空对象。
+        let query = AuthListRequest {
+            provider_id: Some("openai".into()),
+            cursor: cursor.clone(),
+            limit: 200,
+        };
+        let reply = h
+            .call(
+                AUTH_LIST,
+                serde_json::json!({}),
+                serde_json::to_vec(&query).map_err(|_| invalid())?,
+            )
+            .await
+            .map_err(|e| e.into_plugin_fault())?;
+        if reply.result != serde_json::json!({}) {
+            return Err(invalid());
+        }
+        let page: AuthListResult = serde_json::from_slice(&reply.payload).map_err(|_| invalid())?;
         for a in page.accounts {
             if a.provider_id != "openai"
                 || runtime

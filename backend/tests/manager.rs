@@ -41,9 +41,16 @@ impl Fake {
             "host.keys.list" => {
                 empty(json!({"keys":[{"id":"k","name":"测试","enabled":true}],"next_cursor":null}))
             }
-            "host.auth.list" => empty(
-                json!({"accounts":self.ids.iter().map(|id|json!({"account_id":id,"provider_id":"openai","credential_revision":1,"name":id,"authentication_kind":"oauth","enabled":true,"credential_state":"ready","has_refresh_token":true})).collect::<Vec<_>>(),"next_cursor":null}),
-            ),
+            "host.auth.list" => {
+                assert_eq!(p, &json!({}));
+                assert_eq!(
+                    query,
+                    json!({"provider_id":"openai","cursor":null,"limit":200})
+                );
+                payload(
+                    json!({"accounts":self.ids.iter().map(|id|json!({"account_id":id,"provider_id":"openai","credential_revision":1,"name":id,"authentication_kind":"oauth","enabled":true,"credential_state":"ready","has_refresh_token":true})).collect::<Vec<_>>(),"next_cursor":null}),
+                )
+            }
             "host.data.accounts.list" => payload(
                 json!({"schema_version":1,"accounts":self.ids.iter().map(|id|json!({"account_id":id,"provider_id":"openai","name":id,"group_ids":["g"],"enabled":true,"updated_at_ms":0})).collect::<Vec<_>>(),"next_cursor":null}),
             ),
