@@ -1,6 +1,6 @@
 use crate::{
     host::{self, Account},
-    inspection::{self, Sync},
+    inspection::{self, Origin, Sync, comparison},
     model::Method,
     policy::{Config, DAY, LIMIT, Plan},
 };
@@ -27,6 +27,10 @@ pub fn registration() -> ManagementRegistration {
             ("POST", "save"),
             ("POST", "history"),
             ("POST", "inspect"),
+            ("GET", "comparison"),
+            ("POST", "compare-preview"),
+            ("POST", "compare-start"),
+            ("POST", "compare-stop"),
         ]
         .into_iter()
         .map(|(method, path)| ManagementRoute {
@@ -296,6 +300,20 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
                 _ => Err(bad()),
             }
         }
+        ("GET", "comparison") => Ok(json!(comparison::view(h, rev).await?)),
+        ("POST", "compare-preview" | "compare-start") => Ok(json!(
+            comparison::prepare(
+                h,
+                &old,
+                rev,
+                read(&call.payload)?,
+                call.request.path == "compare-start"
+            )
+            .await?
+        )),
+        ("POST", "compare-stop") => {
+            Ok(json!(comparison::stop(h, rev, read(&call.payload)?).await?))
+        }
         ("POST", "inspect") => {
             let m: Manual = read(&call.payload)?;
             if rev != Some(m.revision) || !old.rows.contains_key(&m.id) {
@@ -308,8 +326,15 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
             if status.get(&m.id).is_none_or(|s| s.blocked.is_some()) {
                 return Err(conflict());
             }
-            let e = inspection::inspect(h, &old, rev, &m.id, Some(m.method), &call.cancellation)
-                .await?;
+            let e = inspection::inspect(
+                h,
+                &old,
+                rev,
+                &m.id,
+                Origin::Manual(m.method),
+                &call.cancellation,
+            )
+            .await?;
             Ok(json!(e))
         }
         _ => Err(bad()),
@@ -325,6 +350,13 @@ pub async fn handle(
                 ErrorCode::Cancelled => return Err(e),
                 ErrorCode::PermissionDenied => {
                     (403, "请确认执行 Key 已启用，并有权访问所选账号和模型")
+                }
+                ErrorCode::InvalidInput if call.request.path.starts_with("compare-") => (
+                    400,
+                    "请选择 1 至 50 个账号和一道轻量题。下轮同题需要先开启自动巡检",
+                ),
+                ErrorCode::Conflict if call.request.path.starts_with("compare-") => {
+                    (409, "已有横评、无人可测或配置已变化，请刷新后重新预览")
                 }
                 ErrorCode::InvalidInput if call.request.path == "quota-apply" => {
                     (400, "请勾选账号并设置 1 至 100 的整数百分比或解除上限")

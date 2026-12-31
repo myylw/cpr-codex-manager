@@ -1,5 +1,6 @@
 //! 账号共享冷却记录。先以宿主版本认领，再执行，进程中断不重放。
 pub mod budget;
+pub mod comparison;
 pub mod storage;
 use crate::{
     host,
@@ -155,18 +156,28 @@ async fn check(
     access.target.ok_or_else(conflict)
 }
 
+pub enum Origin<'a> {
+    Manual(Method),
+    Automatic,
+    Comparison(&'a comparison::Batch),
+}
 pub async fn inspect(
     h: &HostClient,
     plan: &Plan,
     revision: Option<u64>,
     id: &str,
-    manual: Option<Method>,
+    origin: Origin<'_>,
     cancel: &CallCancellation,
 ) -> Result<Entry, PluginFault> {
     let c = &plan.config;
     let k = key(id);
     let (data, v) = host::get::<Packed>(h, &k).await?;
-    let interval = if manual.is_some() { 1 } else { c.interval };
+    let manual = match origin {
+        Origin::Manual(_) => true,
+        Origin::Automatic => false,
+        Origin::Comparison(b) => b.mode == comparison::Mode::Now,
+    };
+    let interval = if manual { 1 } else { c.interval };
     if (v.is_some() && !data.due(host::now(), interval)) || !on_duty(plan, id, host::now()) {
         return Err(conflict());
     }
@@ -175,25 +186,35 @@ pub async fn inspect(
     } else {
         Ledger::default()
     };
-    if manual.is_some() {
+    if matches!(origin, Origin::Manual(_)) {
         storage::track(h, &k).await?;
     }
-    let method = match manual {
-        Some(m) => m,
-        None if c.automatic && !c.methods.is_empty() => {
+    let method = match origin {
+        Origin::Manual(m) => m,
+        Origin::Comparison(b) => b.method,
+        Origin::Automatic if c.automatic && !c.methods.is_empty() => {
             let m = c.methods[book.index % c.methods.len()];
             book.index = book.index.wrapping_add(1);
             m
         }
-        None => return Err(conflict()),
+        Origin::Automatic => return Err(conflict()),
     };
     let tasks = model::tasks(method);
     let target = check(h, plan, id, revision).await?;
+    if let Origin::Comparison(b) = origin
+        && (b.target != target
+            || host::availability(h, &[id.to_owned()])
+                .await?
+                .get(id)
+                .is_none_or(|s| s.blocked.is_some()))
+    {
+        return Err(conflict());
+    }
     let at = host::now();
     let mut e = Entry {
         at,
         method,
-        manual: manual.is_some(),
+        manual,
         model: c.model.clone(),
         key_id: Some(c.key.clone()),
         mapped_model: Some(target.clone()),
@@ -326,12 +347,26 @@ pub async fn reconcile(h: &HostClient, cancel: &CallCancellation) -> Result<(), 
         due.retain(|id| access.allowed.contains(id));
         due.truncate(slots);
     }
+    let batch = comparison::claim(h, &plan, revision, &accounts, &mut due).await?;
     let work = stream::iter(due.into_iter().enumerate())
         .map(|(i, id)| {
             let plan = &plan;
+            let group = batch.as_ref().filter(|b| b.running(&id));
             async move {
                 tokio::time::sleep(std::time::Duration::from_millis(i as u64 * 1500)).await;
-                inspect(h, plan, revision, &id, None, cancel).await
+                let result = inspect(
+                    h,
+                    plan,
+                    revision,
+                    &id,
+                    group.map_or(Origin::Automatic, Origin::Comparison),
+                    cancel,
+                )
+                .await;
+                if let Some(b) = group {
+                    comparison::finish(h, b, &id, &result).await?;
+                }
+                result
             }
         })
         .buffer_unordered(3);

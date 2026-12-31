@@ -134,7 +134,7 @@ impl Fake {
             }
             "host.model.execute_stream" => {
                 assert_eq!(p["client_key_id"], "k");
-                assert_eq!(p["account_id"], "a");
+                assert!(self.ids.iter().any(|id| p["account_id"] == *id));
                 assert!(p["previous_response_id"].is_null());
                 assert_eq!(query["store"], false);
                 self.requests.push(query);
@@ -633,4 +633,107 @@ async fn comparable_history_preserves_unfiltered_cooldown_and_excludes_different
     assert_eq!(r["entries"]["a"], json!([]));
     assert_eq!(r["last"]["a"], e["at"]);
     assert_eq!(r["requests"], 0);
+}
+
+async fn preview_and_start(h: &mut Fake, p: &mut Peer, mode: &str, rev: u64) -> Value {
+    let mut job = json!({"revision":rev,"mode":mode,"method":"paths","ids":h.ids});
+    let (code, preview) = h.api(p, "compare-preview", Some(job.clone())).await;
+    assert_eq!(code, 200, "{preview}");
+    job["target"] = preview["batch"]["target"].clone();
+    job["serial"] = preview["serial"].clone();
+    let (code, v) = h.api(p, "compare-start", Some(job.clone())).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(h.api(p, "compare-start", Some(job)).await.0, 409);
+    v["batch"].clone()
+}
+#[tokio::test]
+async fn next_question_takes_one_normal_slot_and_is_not_replayed() {
+    let mut p = Peer::start().await;
+    let mut h = Fake {
+        ids: vec!["a".into()],
+        ..Fake::default()
+    };
+    h.setup(&mut p, true).await;
+    let b = preview_and_start(&mut h, &mut p, "next", 1).await;
+    assert_eq!(b["rows"]["a"]["status"], "waiting");
+    assert!(h.requests.is_empty());
+    drop(p);
+    let mut p = Peer::start().await;
+    h.tick(&mut p).await;
+    h.tick(&mut p).await;
+    assert_eq!(h.requests.len(), 1);
+    assert!(
+        h.requests[0]["input"][1]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("坐标")
+    );
+    let final_batch = h.api(&mut p, "comparison", None).await.1;
+    assert_eq!(final_batch["batch"]["rows"]["a"]["status"], "miss");
+    assert_eq!(h.state["inspection-budget"].1["used"], 1);
+    let (_, hist) = h.api(&mut p, "history", Some(json!(["a"]))).await;
+    assert_eq!(hist["entries"]["a"][0]["manual"], false);
+    h.ids.clear();
+    h.tick(&mut p).await;
+    assert!(h.api(&mut p, "comparison", None).await.1["batch"].is_null());
+}
+#[tokio::test]
+async fn comparison_honors_stop_budget_and_host_restrictions() {
+    let mut p = Peer::start().await;
+    let mut h = Fake {
+        ids: vec!["a".into(), "b".into()],
+        ..Fake::default()
+    };
+    let mut draft = h.setup(&mut p, false).await;
+    draft["revision"] = json!(1);
+    draft["config"]["rotation"] = json!(false);
+    draft["config"]["dailyLimit"] = json!(1);
+    assert_eq!(h.api(&mut p, "save", Some(draft)).await.0, 200);
+    let b = preview_and_start(&mut h, &mut p, "now", 2).await;
+    assert_eq!(b["rows"]["b"]["note"], "今日预算不足");
+    assert_eq!(
+        h.api(&mut p, "compare-stop", Some(json!({"id":b["id"]})))
+            .await
+            .0,
+        200
+    );
+    h.tick(&mut p).await;
+    assert!(h.requests.is_empty());
+    preview_and_start(&mut h, &mut p, "now", 2).await;
+    h.duty = Some("offDuty");
+    h.tick(&mut p).await;
+    assert!(h.requests.is_empty());
+    h.duty = None;
+    preview_and_start(&mut h, &mut p, "now", 2).await;
+    h.tick(&mut p).await;
+    assert_eq!(h.requests.len(), 1);
+    assert_eq!(h.state["inspection-budget"].1["used"], 1);
+}
+#[tokio::test]
+async fn two_accounts_same_question_independent_sessions_and_results() {
+    let mut p = Peer::start().await;
+    let mut h = Fake {
+        ids: vec!["a".into(), "b".into()],
+        ..Fake::default()
+    };
+    let mut draft = h.setup(&mut p, false).await;
+    draft["revision"] = json!(1);
+    draft["config"]["rotation"] = json!(false);
+    assert_eq!(h.api(&mut p, "save", Some(draft)).await.0, 200);
+    preview_and_start(&mut h, &mut p, "now", 2).await;
+    h.tick(&mut p).await;
+    assert_eq!(h.requests.len(), 2);
+    assert_eq!(
+        h.requests[0]["input"][1]["content"],
+        h.requests[1]["input"][1]["content"]
+    );
+    assert_ne!(
+        h.requests[0]["prompt_cache_key"],
+        h.requests[1]["prompt_cache_key"]
+    );
+    let b = h.api(&mut p, "comparison", None).await.1;
+    for id in ["a", "b"] {
+        assert_eq!(b["batch"]["rows"][id]["status"], "miss");
+    }
+    assert_eq!(h.state["inspection-budget"].1["used"], 2);
 }

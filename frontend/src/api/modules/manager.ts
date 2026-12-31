@@ -64,7 +64,27 @@ export type LimitEdit = 'keep' | 'clear' | { set: number }
 export interface Bucket { limit: number | null, used: number | null }
 export interface QuotaRow extends Named { stamp: string, groups: string[], short: Bucket | null, week: Bucket | null }
 export interface QuotaDraft { targets: Record<string, string>, short: LimitEdit, week: LimitEdit }
+export type CompareMode = 'next' | 'now'
+export interface Batch {
+  id: string
+  method: Method
+  model: string
+  target: string
+  keyId: string
+  effort: string | null
+  version: string
+  mode: CompareMode
+  createdAt: number
+  expiresAt: number
+  rows: Record<string, { status: 'waiting' | Entry['status'], note: string, elapsed: number, at: number }>
+}
+export interface Comparison { batch: Batch | null, serial: number | null }
+export interface CompareRequest { revision: number, method: Method, mode: CompareMode, ids: string[], target?: string, serial?: number | null }
 export const manager = {
+  comparison: () => request<Comparison>('comparison'),
+  comparePreview: (d: CompareRequest) => request<Comparison>('compare-preview', d),
+  compareStart: (d: CompareRequest) => request<Comparison>('compare-start', d),
+  stop: (id: string) => request<Comparison>('compare-stop', { id }),
   models: (key: string) => request<string[]>('models', { key }),
   quotas: () => request<QuotaRow[]>('quotas'),
   applyQuota: (draft: QuotaDraft) => request<{ applied: string[], unconfirmed: string[] }>('quota-apply', draft),

@@ -6,6 +6,7 @@ import { Activity, Check, Clock3, RefreshCw, Wrench } from '@lucide/vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { duration, hour, manager, seats, styles, time, total } from './api/modules/manager'
 import BudgetMeter from './components/BudgetMeter.vue'
+import Comparison from './components/Comparison.vue'
 import HelpTip from './components/HelpTip.vue'
 import History from './components/History.vue'
 import ModelPicker from './components/ModelPicker.vue'
@@ -315,7 +316,8 @@ onMounted(() => void load())
         <p v-else-if="busy">
           正在读取账号目录…
         </p>
-        <History v-if="saved && tab === 'check'" :saved="saved" :names="names" :dirty="dirty || busy || pending || simulation" :authorized="report?.authorized ?? null" @busy="checking = $event" @changed="load()" />
+        <Comparison v-if="saved && tab === 'check'" :saved="saved" :names="names" :dirty="dirty || busy || pending || simulation || checking" :authorized="report?.authorized ?? null" @busy="checking = $event" @complete="!dirty && !simulation && !checking && load()" />
+        <History v-if="saved && tab === 'check'" :saved="saved" :names="names" :dirty="dirty || busy || pending || simulation || checking" :authorized="report?.authorized ?? null" @busy="checking = $event" @changed="load()" />
       </template>
     </main>
   </ZConfigProvider>
