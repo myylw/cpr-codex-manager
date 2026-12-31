@@ -1,8 +1,11 @@
 <script setup lang="ts">
+import type { Cell } from './historyTimeline'
 import type { Days, Entry, History, Method, Overview, Sample } from '@/api/modules/manager'
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { hour, labels, manager, outcomes, time } from '@/api/modules/manager'
 import HelpTip from './HelpTip.vue'
+import HistoryStrip from './HistoryStrip.vue'
+import { buildTimeline, detailRanges, resolution } from './historyTimeline'
 import { historyColumns, moment, topic, useWindowColumns, windowRange } from './useWindowColumns'
 
 const props = defineProps<{ saved: Overview, names: Record<string, string>, dirty: boolean, authorized: string[] | null, restricted: string[] }>()
@@ -12,8 +15,7 @@ const ids = computed(() => Object.keys(props.saved.current.ranges))
 const visible = computed(() => ids.value.slice(page.value * 10, page.value * 10 + 10))
 const ranges = [1, 2, 7, 14, 30] as const
 const days = ref<Days>(1)
-const step = computed(() => ({ 1: 1, 2: 2, 7: 6, 14: 12, 30: 24 })[days.value])
-const count = computed(() => days.value * 24 / step.value)
+const step = computed(() => resolution[days.value])
 const data = ref<History>()
 const method = ref<Method | null>(null)
 const same = ref(false)
@@ -44,18 +46,27 @@ function summarize(entries: Sample[]) {
   return { passed, judged, rate, elapsed, misses, errors: entries.filter(e => e.status === 'error').length, weak: entries.filter(e => e.status === 'unknown').length }
 }
 const all = computed(() => summarize(Object.values(data.value?.entries ?? {}).flat()))
+const scaleLabel = computed(() => {
+  const hours = new Set<number>()
+  for (const samples of Object.values(data.value?.entries ?? {})) {
+    for (const sample of samples) {
+      if (sample.window)
+        hours.add(sample.window[1])
+    }
+  }
+  for (const gaps of Object.values(data.value?.gaps ?? {})) {
+    for (const [a, b] of gaps)
+      hours.add((b - a) / hour)
+  }
+  if (Math.max(...hours) < step.value)
+    return step.value === 24 ? '按天汇总' : `每 ${step.value} 小时汇总`
+  return hours.size === 1 ? `自动巡检每轮 ${[...hours][0]} 小时` : '按历史巡检周期展示'
+})
 
 const confirm = ref('')
 const manual = ref<Method>('candy')
 const pending = ref('')
 const error = ref('')
-const priority = { error: 6, miss: 5, unknown: 4, running: 3, skipped: 2, pass: 1 }
-interface Cell {
-  start: number
-  end: number
-  peak?: Sample
-  samples: Sample[]
-}
 const selected = ref<{ id: string, at: number }>()
 const details = ref<Entry[]>([])
 const detail = computed(() => details.value.find(e => e.at === selected.value?.at))
@@ -67,18 +78,9 @@ function tick(at: number) {
   const d = new Date(at)
   return days.value === 1 ? time(at) : `${d.getMonth() + 1}/${d.getDate()}${days.value === 2 ? ` ${time(at)}` : ''}`
 }
-function describe(cell: Cell) {
-  const interval = `${timestamp(cell.start)} – ${timestamp(cell.end)}`
-  if (!cell.peak)
-    return `${interval} · 无记录`
-  const counts = new Map<string, number>()
-  for (const e of cell.samples)
-    counts.set(e.status, (counts.get(e.status) ?? 0) + 1)
-  return `${interval} · ${Array.from(counts, ([k, v]) => `${outcomes[k as Sample['status']]} ${v} 次`).join('、')}`
-}
 function isOpen(id: string, cell: Cell) {
   const s = selected.value
-  return !!s && s.id === id && cell.start < s.at && s.at <= cell.end
+  return !!s && s.id === id && cell.samples.some(item => item.at === s.at)
 }
 let detailSeq = 0
 function close() {
@@ -98,7 +100,12 @@ async function show(id: string, cell: Cell, at?: number) {
   error.value = ''
   selected.value = { id, at: at ?? cell.peak.at }
   try {
-    const entries = await manager.details(id, cell.start, cell.end)
+    const entries: Entry[] = []
+    for (const [a, b] of detailRanges(cell.samples)) {
+      if (n !== detailSeq)
+        return
+      entries.push(...await manager.details(id, a, b))
+    }
     if (n !== detailSeq)
       return
     details.value = entries.filter(entry => (recent.value || windows.value) ? entry.at === selected.value?.at : cell.samples.some(sample => entry.at === sample.at))
@@ -142,28 +149,14 @@ function blocked(id: string, now: number, latest?: number) {
 const rows = computed(() => visible.value.map((id) => {
   const entries = data.value?.entries[id] || []
   const now = data.value?.at || Date.now()
-  const start = now - days.value * 24 * hour
-  const width = step.value * hour
-  const cells: Cell[] = Array.from({ length: count.value }, (_, i) => ({
-    start: start + i * width,
-    end: start + (i + 1) * width,
-    samples: [],
-  }))
-  // 与服务端一致，左开右闭。相同严重程度时优先打开最新一次。
-  for (const e of entries) {
-    const c = cells[Math.ceil((e.at - start) / width) - 1]
-    if (c) {
-      c.samples.push(e)
-      if (!c.peak || priority[e.status] >= priority[c.peak.status])
-        c.peak = e
-    }
-  }
+  const cells = buildTimeline(entries, data.value?.gaps[id] ?? [], now, days.value)
+  const latest = data.value?.latest[id]
   const results = columns.value.map(col => ({ col, result: col.results.get(id) }))
-  return { id, cells, entries, results, stats: summarize(entries), reason: blocked(id, now, data.value?.last[id]) }
+  return { id, cells, entries, results, latest, stats: summarize(entries), reason: blocked(id, now, data.value?.last[id]) }
 }))
 const displayed = computed(() => issues.value ? rows.value.filter(row => row.entries.some(abnormal)) : rows.value)
 function sampleCell(cells: Cell[], sample: Sample) {
-  return cells.find(c => c.start < sample.at && sample.at <= c.end)!
+  return cells.find(c => c.samples.includes(sample))!
 }
 let seq = 0
 onUnmounted(() => {
@@ -259,7 +252,7 @@ async function run(id: string) {
     <div class="line">
       <h2>
         巡检记录<HelpTip label="巡检记录">
-          按已保存的账号范围显示，向前滚动统计，最多保留 30 天。按窗口查看时，只展示本页有自动记录的窗口，按实际题目、执行条件和横评分列。手动检测、本轮加测和旧版记录可在时间轴查看。同一格内优先显示请求失败、偏差或证据不足，点击查看每次结果。指纹只反映与参考样本的相似程度，单次结果不能证明模型身份。
+          按已保存的账号范围显示，向前滚动统计，最多保留 30 天。按窗口查看时，只展示本页有自动记录的窗口，按实际题目、执行条件和横评分列。手动检测、本轮加测和旧版记录可在时间轴查看。时间轴按检测时的窗口合并，短窗口按时段汇总，首尾只显示范围内的部分。颜色代表有效判定的符合率，点击查看每次检测。账号下方显示近 30 天内符合筛选的最近有效判定。斜纹是当轮未测，悬停查看维护时观察到的原因。筛选题目和条件时隐藏未测原因。指纹只反映与参考样本的相似程度，单次结果不能证明模型身份。
         </HelpTip>
       </h2>
       <div class="actions">
@@ -313,12 +306,26 @@ async function run(id: string) {
             {{ groups.length }} 列同题记录 ·
           </template>
           <template v-else-if="!recent">
-            每格 {{ step }} 小时 ·
+            {{ scaleLabel }} ·
           </template>本页 {{ data.requests.toLocaleString() }} 次请求 · Token 用量 {{ data.tokens?.toLocaleString() ?? '暂无数据' }}
         </p>
         <label for="cm-manual">手动检测<select id="cm-manual" v-model="manual" :disabled="!!pending"><option v-for="(label, key) in labels" :key="key" :value="key">{{ label }}</option></select></label>
       </div>
-      <div class="legend">
+      <div v-if="view === 'timeline'" class="legend history-key">
+        <span>
+          符合率 0% <i class="gradient" /> 100%
+          <HelpTip label="时间轴图例">
+            色块表示该时段的检测结果。全部偏差显示 ×。有判定的色块若还包含请求失败、证据不足或跳过，额外标 !。额表示额度受限，… 表示本轮待测或检测中。未测不参与符合率。
+          </HelpTip>
+        </span>
+        <span><i class="error" />! 请求失败</span>
+        <span><i class="unknown" />? 证据不足</span>
+        <span><i class="rest" />轮休</span>
+        <span><i class="absent" />未测</span>
+        <span><i class="empty" />无记录</span>
+        <span v-if="days <= 2">短线为实测时刻</span>
+      </div>
+      <div v-else class="legend">
         <span v-for="(label, key) in outcomes" :key="key"><i :class="key" />{{ label }}</span><span><i class="empty" />无记录</span>
       </div>
       <div v-if="windows && maxPage" class="pager">
@@ -353,8 +360,14 @@ async function run(id: string) {
           本页没有符合筛选条件的账号
         </p>
         <template v-for="row in displayed" :key="row.id">
-          <div class="track">
-            <span class="name" :title="row.id">{{ names[row.id] || row.id }}</span>
+          <div class="track" :class="{ plotted: view === 'timeline' }">
+            <div class="identity">
+              <span class="name" :title="row.id">{{ names[row.id] || row.id }}</span>
+              <small v-if="row.latest" :title="`最近有效判定 · ${timestamp(row.latest[0])} · ${outcomes[row.latest[1]]}`" :class="{ deviation: row.latest[1] === 'miss' }">
+                {{ row.latest[1] === 'pass' ? '✓ 通过' : '× 偏差' }} · {{ moment(row.latest[0], data.at) }}
+              </small>
+              <small v-else>暂无判定</small>
+            </div>
             <div v-if="recent" class="line compact">
               <div class="recent">
                 <span v-if="!row.entries.length" class="muted">无记录</span>
@@ -372,11 +385,7 @@ async function run(id: string) {
                 <span v-else class="gap" aria-label="无记录">—</span>
               </template>
             </div>
-            <div v-else class="cells" :style="{ gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))` }">
-              <button v-for="(cell, i) in row.cells" :key="i" class="cell" :disabled="!cell.peak" :class="cell.peak?.status || 'empty'" :title="describe(cell)" :aria-label="`${names[row.id] || row.id} ${describe(cell)}`" :aria-pressed="isOpen(row.id, cell)" @click="show(row.id, cell)">
-                {{ cell.peak ? ({ miss: '×', unknown: '?', error: '!', pass: '', running: '…', skipped: '–' })[cell.peak.status] : '' }}
-              </button>
-            </div>
+            <HistoryStrip v-else :cells="row.cells" :name="names[row.id] || row.id" :now="data.at" :selected="selected?.id === row.id ? selected.at : undefined" :ticks="days <= 2" @select="show(row.id, $event)" />
             <button class="action" :disabled="!!row.reason || !!pending" :aria-expanded="confirm === row.id" @click="ask(row.id)">
               {{ pending === row.id ? '检测中' : row.reason || '检测' }}
             </button>
@@ -432,6 +441,57 @@ async function run(id: string) {
 </template>
 
 <style scoped>
+section {
+  --poor: #d94c57;
+  --middle: #d69425;
+  --missing:
+    repeating-linear-gradient(125deg, transparent 0 3px, color-mix(in srgb, var(--muted) 38%, transparent) 3px 5px),
+    var(--edge);
+}
+.history-key i.gradient {
+  width: 76px;
+  background: linear-gradient(to right in oklch, var(--poor), var(--middle), var(--on));
+}
+.history-key i.absent {
+  background: var(--missing);
+}
+.identity {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+.identity small {
+  font-size: 12px;
+}
+.deviation {
+  color: color-mix(in srgb, var(--poor) 80%, var(--fg));
+}
+@media (max-width: 650px) {
+  .track.plotted {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .plotted .identity {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+    align-items: baseline;
+  }
+  .plotted .ribbon {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+  .plotted .action {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .track.ticks:has(.scale) {
+    grid-template-columns: 1fr;
+  }
+  .track.ticks:has(.scale) > span {
+    display: none;
+  }
+}
+
 .window-cells {
   display: grid;
   align-items: stretch;

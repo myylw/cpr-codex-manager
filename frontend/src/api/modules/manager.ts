@@ -87,7 +87,17 @@ export interface Entry {
 // 窗口起点、小时数、本页执行条件编号、是否被「下轮同题」替换。
 export type Sample = Pick<Entry, 'at' | 'status' | 'elapsed' | 'method'> & { window?: [number, number, number, boolean] }
 export type Days = 1 | 2 | 7 | 14 | 30
-export interface History { at: number, last: Record<string, number>, entries: Record<string, Sample[]>, requests: number, tokens: number | null }
+export type GapReason = 'rest' | 'quota' | 'rate' | 'host' | 'access' | 'budget' | 'cooldown' | 'missed'
+export type Gap = [start: number, end: number, reason: GapReason]
+export interface History {
+  at: number
+  last: Record<string, number>
+  latest: Record<string, [number, 'pass' | 'miss']>
+  entries: Record<string, Sample[]>
+  gaps: Record<string, Gap[]>
+  requests: number
+  tokens: number | null
+}
 export type LimitEdit = 'keep' | 'clear' | { set: number }
 export interface Bucket { limit: number | null, used: number | null, resetAt: string | null, stale: boolean }
 export interface QuotaRow extends Named { stamp: string, groups: string[], short: Bucket | null, week: Bucket | null }
