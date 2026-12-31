@@ -7,6 +7,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { duration, hour, labels, manager, seats, styles, time, total } from './api/modules/manager'
 import HelpTip from './components/HelpTip.vue'
 import History from './components/History.vue'
+import ModelPicker from './components/ModelPicker.vue'
 import QuotaTools from './components/QuotaTools.vue'
 import Timeline from './components/Timeline.vue'
 
@@ -55,7 +56,7 @@ const invalid = computed(() => {
   if (!Number.isInteger(c.interval) || c.interval < 1 || c.interval > 168)
     return '请填写 1 至 168 之间的整数小时'
   if (c.automatic && (!c.key || !c.model || !c.methods.length))
-    return '自动巡检需要执行 Key、上游模型和至少一种检测方法'
+    return '自动巡检需要执行 Key、请求模型和至少一种检测方法'
   if (!Number.isInteger(add.value) || add.value < 0 || add.value > 100)
     return '模拟增加数量应为 0 至 100 的整数'
   return ''
@@ -292,7 +293,7 @@ onMounted(() => void load())
             </div>
             <div class="controls">
               <label for="cm-key">执行 Key<select id="cm-key" v-model="config.key"><option value="">请选择</option><option v-for="k in saved.keys" :key="k.id" :value="k.id" :disabled="!k.enabled">{{ k.name }}{{ k.enabled ? '' : ' · 已停用' }}</option></select></label>
-              <label for="cm-model">上游模型<input id="cm-model" v-model.trim="config.model" placeholder="填写模型 ID" maxlength="128"></label>
+              <ModelPicker v-model="config.model" :client-key="config.key" />
               <label for="cm-effort">推理强度<select id="cm-effort" v-model="config.effort"><option :value="null">默认</option><option v-for="v in ['low', 'medium', 'high', 'xhigh', 'max']" :key="v">{{ v }}</option></select></label>
               <label for="cm-interval">每 <input id="cm-interval" v-model.number="config.interval" type="number" min="1" max="168"> 小时</label>
             </div>
@@ -302,7 +303,11 @@ onMounted(() => void load())
               </template>
             </div>
             <div v-if="report && config.key && config.model" class="note">
-              {{ report.authorized ? `Key 已授权 ${report.authorized.length} / ${report.ids.length} 个账号` : '暂时无法核验权限' }}<span v-if="config.automatic && report.authorized"> · 预计每天约 {{ Math.round(estimated) }} 次轻量请求（按值班时长估算）</span>
+              <span v-if="report.access?.target && report.access.target !== config.model">全局映射至 {{ report.access.target }} · </span>
+              {{ report.authorized ? `Key 已授权 ${report.authorized.length} / ${report.ids.length} 个账号` : '暂时无法核验权限' }}<template v-if="report.access?.target">
+                <span v-if="report.access.restricted.length"> · 模型受限 {{ report.access.restricted.length }}</span>
+                <span v-if="report.ids.length > report.access.allowed.length + report.access.restricted.length"> · 账号无权限 {{ report.ids.length - report.access.allowed.length - report.access.restricted.length }}</span>
+              </template><span v-if="config.automatic && report.authorized"> · 预计每天约 {{ Math.round(estimated) }} 次轻量请求（按值班时长估算）</span>
             </div>
           </section>
         </fieldset>

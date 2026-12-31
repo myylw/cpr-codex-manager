@@ -113,11 +113,9 @@ async fn check(
     plan: &Plan,
     id: &str,
     revision: Option<u64>,
-) -> Result<(), PluginFault> {
-    if !host::authorized(h, &plan.config, &[id.to_owned()])
-        .await?
-        .contains(id)
-    {
+) -> Result<String, PluginFault> {
+    let access = crate::catalog::access(h, &plan.config, &[id.to_owned()], false).await?;
+    if !access.allowed.contains(id) {
         return Err(PluginFault::new(
             ErrorCode::PermissionDenied,
             "当前 Key 没有此账号或模型权限",
@@ -127,7 +125,7 @@ async fn check(
     if v != revision || !on_duty(&current, id, host::now()) {
         return Err(conflict());
     }
-    Ok(())
+    access.target.ok_or_else(conflict)
 }
 
 pub async fn inspect(
@@ -163,7 +161,7 @@ pub async fn inspect(
         None => return Err(conflict()),
     };
     let tasks = model::tasks(method);
-    check(h, plan, id, revision).await?;
+    let target = check(h, plan, id, revision).await?;
     let at = host::now();
     let mut e = Entry {
         at,
@@ -188,7 +186,9 @@ pub async fn inspect(
     let mut outputs = Vec::new();
     let count = tasks.len();
     for task in tasks {
-        if cancel.is_cancelled() || check(h, plan, id, revision).await.is_err() {
+        if cancel.is_cancelled()
+            || check(h, plan, id, revision).await.ok().as_ref() != Some(&target)
+        {
             e.status = "skipped".into();
             e.note = "排班、授权或执行状态发生变化".into();
             break;
@@ -208,7 +208,7 @@ pub async fn inspect(
     }
     if outputs.len() == count {
         let (status, note) = if method == Method::Fingerprint {
-            let model = c.model.clone();
+            let model = target;
             tokio::task::spawn_blocking(move || model::fingerprint(&model, &outputs))
                 .await
                 .map_err(|_| host::invalid())?

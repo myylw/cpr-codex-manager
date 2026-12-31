@@ -37,7 +37,8 @@ export interface Overview {
   current: Preview
 }
 export interface Draft { config: Config, revision: number | null, ids: string[], add: number, omit: string | null }
-export interface Report { preview: Preview, ids: string[], authorized: string[] | null, styles: Summary[], accounts: Account[] }
+export interface Access { allowed: string[], restricted: string[], target: string | null }
+export interface Report { access: Access | null, preview: Preview, ids: string[], authorized: string[] | null, styles: Summary[], accounts: Account[] }
 export interface Entry {
   at: number
   method: Method
@@ -59,6 +60,7 @@ export interface Bucket { limit: number | null, used: number | null }
 export interface QuotaRow extends Named { stamp: string, groups: string[], short: Bucket | null, week: Bucket | null }
 export interface QuotaDraft { targets: Record<string, string>, short: LimitEdit, week: LimitEdit }
 export const manager = {
+  models: (key: string) => request<string[]>('models', { key }),
   quotas: () => request<QuotaRow[]>('quotas'),
   applyQuota: (draft: QuotaDraft) => request<{ applied: string[], unconfirmed: string[] }>('quota-apply', draft),
   overview: () => request<Overview>('overview'),

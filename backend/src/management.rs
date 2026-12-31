@@ -21,6 +21,7 @@ pub fn registration() -> ManagementRegistration {
         routes: [
             ("GET", "overview"),
             ("GET", "quotas"),
+            ("POST", "models"),
             ("POST", "quota-apply"),
             ("POST", "preview"),
             ("POST", "save"),
@@ -120,6 +121,15 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
         return Err(bad());
     }
     match (call.request.method.as_str(), call.request.path.as_str()) {
+        ("POST", "models") => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Query {
+                key: String,
+            }
+            let q: Query = read(&call.payload)?;
+            return Ok(json!(crate::catalog::models(h, &q.key).await?));
+        }
         ("GET", "quotas") => return crate::quota::list(h).await,
         ("POST", "quota-apply") => return crate::quota::apply(h, read(&call.payload)?).await,
         _ => {}
@@ -166,17 +176,25 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
             let accounts = host::directory(h).await?;
             let at = host::now();
             let (plan, real) = simulate(&old, &accounts, &d, at)?;
-            let auth =
-                host::authorized(h, &d.config, &real.iter().cloned().collect::<Vec<_>>()).await;
+            let auth = crate::catalog::access(
+                h,
+                &d.config,
+                &real.iter().cloned().collect::<Vec<_>>(),
+                !save,
+            )
+            .await;
             if save {
                 if real != d.ids {
                     return Err(conflict());
                 }
-                if d.config.automatic && !real.is_empty() && auth?.is_empty() {
-                    return Err(PluginFault::new(
-                        ErrorCode::PermissionDenied,
-                        "巡检范围未授权",
-                    ));
+                if d.config.automatic {
+                    let access = auth?;
+                    if access.target.is_none() || (!real.is_empty() && access.allowed.is_empty()) {
+                        return Err(PluginFault::new(
+                            ErrorCode::PermissionDenied,
+                            "巡检范围未授权",
+                        ));
+                    }
                 }
                 let revision = host::put(h, "plan", &plan, rev).await?;
                 Ok(json!({"revision":revision}))
@@ -194,7 +212,7 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
                     json!({"low":p.low,"high":p.high,"duration":p.duration})
                 });
                 Ok(
-                    json!({"preview":active,"ids":real,"authorized":auth.ok(),"styles":styles,"accounts":accounts}),
+                    json!({"preview":active,"ids":real,"authorized":auth.as_ref().ok().map(|a|&a.allowed),"access":auth.ok(),"styles":styles,"accounts":accounts}),
                 )
                 }).await.map_err(|_|host::invalid())?
             }

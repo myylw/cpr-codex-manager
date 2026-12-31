@@ -78,7 +78,7 @@ impl Config {
             && self.hours <= 16
             && self.minimum.is_none_or(|v| (1..=LIMIT).contains(&v))
             && (1..=168).contains(&self.interval)
-            && self.model.len() <= 128
+            && self.model.len() <= 256
             && self.key.len() <= 256
             && self.model.trim() == self.model
             && !self.model.chars().any(char::is_control)

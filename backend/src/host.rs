@@ -55,9 +55,9 @@ pub async fn keys(host: &HostClient) -> Result<Vec<ClientKey>, PluginFault> {
     }
 }
 
-use crate::policy::{Config, LIMIT, Scope};
+use crate::policy::{LIMIT, Scope};
 use gateway_plugin_sdk::call::{
-    data::{AccessQuery, AccountFactsQuery, ClientKeyFactsQuery},
+    data::AccountFactsQuery,
     host::{
         AUTH_LIST, AuthListRequest, AuthListResult, STATE_GET, STATE_PUT, StateGetRequest,
         StateGetResult, StatePutRequest, StatePutResult,
@@ -215,46 +215,6 @@ pub async fn directory(h: &HostClient) -> Result<Vec<Account>, PluginFault> {
     }
     accounts.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(accounts)
-}
-
-pub async fn authorized(
-    h: &HostClient,
-    c: &Config,
-    ids: &[String],
-) -> Result<BTreeSet<String>, PluginFault> {
-    if c.key.is_empty() || c.model.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let key = h
-        .key_facts(ClientKeyFactsQuery {
-            client_key_id: c.key.clone(),
-        })
-        .await?;
-    if key.client_key_id != c.key || !key.enabled {
-        return Ok(BTreeSet::new());
-    }
-    let mut allowed = BTreeSet::new();
-    for chunk in ids.chunks(200) {
-        let result = h
-            .check_access(AccessQuery {
-                client_key_id: c.key.clone(),
-                account_ids: chunk.to_vec(),
-                upstream_model: Some(c.model.clone()),
-            })
-            .await?;
-        if result.client_key_id != c.key || result.accounts.len() != chunk.len() {
-            return Err(invalid());
-        }
-        for (id, a) in chunk.iter().zip(result.accounts) {
-            if id != &a.account_id {
-                return Err(invalid());
-            }
-            if a.allowed {
-                allowed.insert(a.account_id);
-            }
-        }
-    }
-    Ok(allowed)
 }
 
 // 固定的宿主内部路由，使用插件身份，不接收外部 URL 或管理页请求头。

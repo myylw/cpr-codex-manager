@@ -17,6 +17,8 @@ struct Fake {
     requests: Vec<Value>,
     closes: usize,
     deny: bool,
+    hidden: bool,
+    alias: bool,
     read_group: bool,
     account_page: bool,
     status: Option<&'static str>,
@@ -108,9 +110,28 @@ impl Fake {
             "host.data.keys.get" => payload(
                 json!({"schema_version":1,"client_key_id":"k","enabled":true,"group_ids":["g"]}),
             ),
-            "host.data.access.check" => payload(
-                json!({"schema_version":1,"client_key_id":"k","accounts":query["account_ids"].as_array().unwrap().iter().map(|id|json!({"account_id":id,"allowed":!self.deny})).collect::<Vec<_>>()}),
-            ),
+            "host.models.list" => {
+                assert_eq!(p["client_key_id"], "k");
+                assert_eq!(p["protocol"], "codex");
+                let models = if self.hidden {
+                    json!([])
+                } else {
+                    json!(["test", "test", "team"])
+                };
+                empty(json!({"models":models}))
+            }
+            "host.services.call" => {
+                assert_eq!(p["operation"], "settings.load");
+                empty(json!({"Ok":{"model_mappings":{"team":"test"}}}))
+            }
+            "host.data.access.check" => {
+                if self.alias && !query["upstream_model"].is_null() {
+                    assert_eq!(query["upstream_model"], "test");
+                }
+                payload(
+                    json!({"schema_version":1,"client_key_id":"k","accounts":query["account_ids"].as_array().unwrap().iter().map(|id|json!({"account_id":id,"allowed":!self.deny || query["upstream_model"].is_null()})).collect::<Vec<_>>()}),
+                )
+            }
             "host.model.execute_stream" => {
                 assert_eq!(p["client_key_id"], "k");
                 assert_eq!(p["account_id"], "a");
@@ -520,4 +541,32 @@ async fn cleanup_works_with_features_off_and_distinguishes_disabled_from_deleted
     assert!(!h.state.contains_key(&k));
     assert_eq!(h.state["plan"].1["config"]["scope"]["ids"], json!([]));
     assert_eq!(h.requests.len(), 1);
+}
+
+#[tokio::test]
+async fn key_catalog_and_alias_preflight_are_separate_from_the_requested_model() {
+    let mut p = Peer::start().await;
+    let mut h = Fake {
+        ids: vec!["a".into()],
+        alias: true,
+        ..Fake::default()
+    };
+    let mut draft = h.setup(&mut p, false).await;
+    let (code, models) = h.api(&mut p, "models", Some(json!({"key":"k"}))).await;
+    assert_eq!(code, 200);
+    assert_eq!(models, json!(["team", "test"]));
+    draft["config"]["model"] = json!("team");
+    draft["revision"] = json!(1);
+    h.deny = true;
+    let (_, v) = h.api(&mut p, "preview", Some(draft.clone())).await;
+    assert_eq!(v["access"]["restricted"], json!(["a"]));
+    h.deny = false;
+    assert_eq!(h.api(&mut p, "save", Some(draft)).await.0, 200);
+    let job = json!({"id":"a","method":"ding","revision":2});
+    h.hidden = true;
+    assert_eq!(h.api(&mut p, "inspect", Some(job.clone())).await.0, 403);
+    assert!(h.requests.is_empty());
+    h.hidden = false;
+    assert_eq!(h.api(&mut p, "inspect", Some(job)).await.0, 200);
+    assert_eq!(h.requests[0]["model"], "team");
 }

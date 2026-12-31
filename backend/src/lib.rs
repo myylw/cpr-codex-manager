@@ -1,3 +1,4 @@
+mod catalog;
 mod context;
 pub mod detector;
 mod host;
