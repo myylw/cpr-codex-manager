@@ -79,8 +79,18 @@ struct Manual {
 #[serde(untagged, deny_unknown_fields)]
 enum HistoryQuery {
     Legacy(Vec<String>),
-    Range { ids: BTreeSet<String>, days: u8 },
-    Detail { id: String, start: i64, end: i64 },
+    Range {
+        ids: BTreeSet<String>,
+        days: u8,
+        method: Option<Method>,
+        #[serde(default)]
+        same: bool,
+    },
+    Detail {
+        id: String,
+        start: i64,
+        end: i64,
+    },
 }
 fn bad() -> PluginFault {
     PluginFault::new(ErrorCode::InvalidInput, "输入无效")
@@ -237,15 +247,40 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
                     }
                     Ok(json!({"at":now,"entries":data}))
                 }
-                HistoryQuery::Range { ids, days }
-                    if ids.len() <= 10 && matches!(days, 1 | 2 | 7 | 14 | 30) =>
-                {
+                HistoryQuery::Range {
+                    ids,
+                    days,
+                    method,
+                    same,
+                } if ids.len() <= 10 && matches!(days, 1 | 2 | 7 | 14 | 30) => {
+                    let target = if same {
+                        if method.is_none() {
+                            return Err(bad());
+                        }
+                        Some(
+                            crate::catalog::access(h, &old.config, &[], false)
+                                .await?
+                                .target
+                                .ok_or_else(bad)?,
+                        )
+                    } else {
+                        None
+                    };
                     let mut data = inspection::History::new(now);
                     for id in ids {
                         if old.rows.contains_key(&id) {
-                            let entries =
+                            let mut entries =
                                 inspection::history(h, &id, now - i64::from(days) * DAY, now, now)
                                     .await?;
+                            if let Some(e) = entries.last() {
+                                data.last.insert(id.clone(), e.at);
+                            }
+                            inspection::filter(
+                                &mut entries,
+                                method,
+                                &old.config,
+                                target.as_deref(),
+                            );
                             data.add(id, entries);
                         }
                     }

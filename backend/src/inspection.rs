@@ -20,6 +20,10 @@ pub struct Entry {
     method: Method,
     manual: bool,
     model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mapped_model: Option<String>,
     effort: Option<ReasoningEffort>,
     version: String,
     status: String,
@@ -72,6 +76,7 @@ pub async fn history(
 pub struct History {
     pub entries: std::collections::BTreeMap<String, Vec<Sample>>,
     pub at: i64,
+    pub last: std::collections::BTreeMap<String, i64>,
     requests: usize,
     tokens: Option<u64>,
 }
@@ -79,6 +84,25 @@ pub struct History {
 pub struct Sample {
     at: i64,
     status: String,
+    method: Method,
+    elapsed: i64,
+}
+pub fn filter(
+    items: &mut Vec<Entry>,
+    method: Option<Method>,
+    config: &crate::policy::Config,
+    target: Option<&str>,
+) {
+    items.retain(|e| {
+        method.is_none_or(|m| m == e.method)
+            && target.is_none_or(|upstream| {
+                e.key_id.as_ref() == Some(&config.key)
+                    && e.mapped_model.as_deref() == Some(upstream)
+                    && e.model == config.model
+                    && e.effort == config.effort
+                    && e.version == e.method.version()
+            })
+    });
 }
 impl History {
     pub fn new(at: i64) -> Self {
@@ -100,6 +124,8 @@ impl History {
             samples.push(Sample {
                 at: e.at,
                 status: e.status,
+                method: e.method,
+                elapsed: e.elapsed,
             });
         }
         self.entries.insert(id, samples);
@@ -169,6 +195,8 @@ pub async fn inspect(
         method,
         manual: manual.is_some(),
         model: c.model.clone(),
+        key_id: Some(c.key.clone()),
+        mapped_model: Some(target.clone()),
         effort: c.effort,
         version: method.version().into(),
         status: "running".into(),
@@ -335,6 +363,8 @@ mod tests {
                 method: Method::Candy,
                 manual: false,
                 model: "test".into(),
+                key_id: None,
+                mapped_model: None,
                 effort: None,
                 version: "v1".into(),
                 status: "miss".into(),

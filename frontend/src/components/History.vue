@@ -14,6 +14,22 @@ const days = ref<Days>(1)
 const step = computed(() => ({ 1: 1, 2: 2, 7: 6, 14: 12, 30: 24 })[days.value])
 const count = computed(() => days.value * 24 / step.value)
 const data = ref<History>()
+const method = ref<Method | null>(null)
+const same = ref(false)
+const issues = ref(false)
+const recent = ref(false)
+const abnormal = (e: Sample) => ['miss', 'unknown', 'error'].includes(e.status)
+function summarize(entries: Sample[]) {
+  const passed = entries.filter(e => e.status === 'pass').length
+  const misses = entries.filter(e => e.status === 'miss').length
+  const judged = passed + misses
+  const rate = judged ? `${Math.round(passed * 100 / judged)}%` : '—'
+  const scored = entries.filter(e => (e.status === 'pass' || e.status === 'miss') && e.elapsed > 0)
+  const elapsed = scored.length ? `${(scored.reduce((t, e) => t + e.elapsed, 0) / scored.length / 1000).toFixed(1)} s` : '—'
+  return { passed, judged, rate, elapsed, misses, errors: entries.filter(e => e.status === 'error').length, weak: entries.filter(e => e.status === 'unknown').length }
+}
+const all = computed(() => summarize(Object.values(data.value?.entries ?? {}).flat()))
+
 const confirm = ref('')
 const manual = ref<Method>('candy')
 const pending = ref('')
@@ -70,7 +86,7 @@ async function show(id: string, cell: Cell, at?: number) {
     const entries = await manager.details(id, cell.start, cell.end)
     if (n !== detailSeq)
       return
-    details.value = entries
+    details.value = entries.filter(entry => cell.samples.some(sample => entry.at === sample.at))
     if (!detail.value)
       close()
   }
@@ -85,7 +101,7 @@ function ask(id: string) {
   close()
   confirm.value = confirm.value === id ? '' : id
 }
-function blocked(id: string, now: number, latest?: Sample) {
+function blocked(id: string, now: number, latest?: number) {
   const state = props.saved.availability?.[id]
   const config = props.saved.config
   if (props.dirty)
@@ -102,8 +118,8 @@ function blocked(id: string, now: number, latest?: Sample) {
     return '休息中'
   if (config.dailyLimit && props.saved.budget.used + (manual.value === 'fingerprint' ? 3 : 1) > config.dailyLimit)
     return '预算不足'
-  if (latest && latest.at + hour > now)
-    return `冷却至 ${time(latest.at + hour)}`
+  if (latest && latest + hour > now)
+    return `冷却至 ${time(latest + hour)}`
   return ''
 }
 const rows = computed(() => visible.value.map((id) => {
@@ -125,8 +141,12 @@ const rows = computed(() => visible.value.map((id) => {
         c.peak = e
     }
   }
-  return { id, cells, reason: blocked(id, now, entries.at(-1)) }
+  return { id, cells, entries, stats: summarize(entries), reason: blocked(id, now, data.value?.last[id]) }
 }))
+const displayed = computed(() => issues.value ? rows.value.filter(row => row.entries.some(abnormal)) : rows.value)
+function sampleCell(cells: Cell[], sample: Sample) {
+  return cells.find(c => c.start < sample.at && sample.at <= c.end)!
+}
 let seq = 0
 onUnmounted(() => {
   seq++
@@ -135,7 +155,7 @@ onUnmounted(() => {
 async function refresh() {
   const n = ++seq
   try {
-    const r = await manager.history(visible.value, days.value)
+    const r = await manager.history(visible.value, days.value, method.value, same.value)
     if (n !== seq)
       return
     data.value = r
@@ -154,8 +174,12 @@ async function refresh() {
       error.value = String(e)
   }
 }
-watch([visible, days], ([next, d], [prev, oldDays]) => {
-  if (prev && oldDays === d && JSON.stringify(next) === JSON.stringify(prev)) {
+watch(method, (m) => {
+  if (!m)
+    same.value = false
+})
+watch([visible, days, method, same], ([next, d, m, eq], [prev, oldDays, oldMethod, oldSame]) => {
+  if (prev && oldDays === d && m === oldMethod && eq === oldSame && JSON.stringify(next) === JSON.stringify(prev)) {
     void refresh()
     return
   }
@@ -178,6 +202,11 @@ async function run(id: string) {
   confirm.value = ''
   try {
     const entry = await manager.inspect(props.saved.revision, id, manual.value)
+    if (method.value && method.value !== entry.method) {
+      same.value = false
+      method.value = null
+    }
+    issues.value = false
     details.value = [entry]
     selected.value = { id, at: entry.at }
     await refresh()
@@ -212,10 +241,42 @@ async function run(id: string) {
         </button>
       </div>
     </div>
-    <div v-if="ids.length">
+    <template v-if="ids.length">
+      <div class="line">
+        <div class="controls">
+          <label for="cm-filter">
+            题目<select id="cm-filter" v-model="method" :disabled="!!pending">
+              <option :value="null">全部题目</option><option v-for="(name, k) in labels" :key="k" :value="k">{{ name }}</option>
+            </select>
+          </label>
+          <div class="actions">
+            <label for="cm-same"><input id="cm-same" v-model="same" type="checkbox" :disabled="!method || !saved.config.key || !saved.config.model || !!pending">仅同条件</label>
+            <HelpTip label="仅同条件">
+              先选一道题，再按已保存的 Key、请求模型、全局映射、推理强度和题目版本筛选。老记录缺少条件时不计入。筛选不影响实际冷却。
+            </HelpTip>
+          </div>
+          <label for="cm-issues"><input id="cm-issues" v-model="issues" type="checkbox">本页仅异常账号</label>
+        </div>
+        <div class="range" role="group" aria-label="查看方式">
+          <button :aria-pressed="!recent" :class="{ chosen: !recent }" @click="recent = false">
+            时间轴
+          </button>
+          <button :aria-pressed="recent" :class="{ chosen: recent }" @click="recent = true">
+            近 5 次
+          </button>
+        </div>
+      </div>
+      <div v-if="data" class="metrics">
+        <div><small>本页符合预期<HelpTip label="符合预期比例">仅统计可判定的样本，分母包含符合预期和偏差。平均耗时取这些样本的有效耗时。异常账号包含偏差、请求失败和证据不足。</HelpTip></small><strong>{{ all.rate }} <small>{{ all.passed }} / {{ all.judged }}</small></strong></div>
+        <div><small>偏差</small><strong>{{ all.misses }} 次</strong></div>
+        <div><small>请求失败 / 证据不足</small><strong>{{ all.errors }} / {{ all.weak }}</strong></div>
+        <div><small>平均耗时</small><strong>{{ all.elapsed }}</strong></div>
+      </div>
       <div class="line">
         <p v-if="data" class="muted">
-          每格 {{ step }} 小时 · 本页 {{ data.requests.toLocaleString() }} 次请求 · Token 用量 {{ data.tokens?.toLocaleString() ?? '暂无数据' }}
+          <template v-if="!recent">
+            每格 {{ step }} 小时 ·
+          </template>本页 {{ data.requests.toLocaleString() }} 次请求 · Token 用量 {{ data.tokens?.toLocaleString() ?? '暂无数据' }}
         </p>
         <label for="cm-manual">手动检测<select id="cm-manual" v-model="manual" :disabled="!!pending"><option v-for="(label, key) in labels" :key="key" :value="key">{{ label }}</option></select></label>
       </div>
@@ -224,14 +285,30 @@ async function run(id: string) {
       </div>
       <div v-if="data" class="timeline">
         <div class="track ticks">
-          <span>账号</span><div class="scale">
+          <span>账号</span>
+          <div v-if="recent" class="line">
+            <span>近 5 次 · 由旧到新</span><span>所选时间内符合率 / 平均耗时</span>
+          </div>
+          <div v-else class="scale">
             <span v-for="i in [24, 18, 12, 6, 0]" :key="i">{{ tick(data.at - i * days * hour) }}</span>
           </div><span>操作</span>
         </div>
-        <template v-for="row in rows" :key="row.id">
+        <p v-if="!displayed.length" class="muted">
+          本页没有符合筛选条件的账号
+        </p>
+        <template v-for="row in displayed" :key="row.id">
           <div class="track">
             <span class="name" :title="row.id">{{ names[row.id] || row.id }}</span>
-            <div class="cells" :style="{ gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))` }">
+            <div v-if="recent" class="line compact">
+              <div class="recent">
+                <span v-if="!row.entries.length" class="muted">无记录</span>
+                <button v-for="e in row.entries.slice(-5)" :key="e.at" class="cell" :class="e.status" :aria-pressed="selected?.id === row.id && selected.at === e.at" :aria-label="`${names[row.id]} ${timestamp(e.at)} ${labels[e.method]} ${outcomes[e.status]}`" :title="`${timestamp(e.at)} · ${labels[e.method]} · ${outcomes[e.status]}`" @click="show(row.id, sampleCell(row.cells, e), e.at)">
+                  {{ { pass: '✓', miss: '×', unknown: '?', error: '!', running: '…', skipped: '–' }[e.status] }}
+                </button>
+              </div>
+              <span>{{ row.stats.rate }} ({{ row.stats.passed }}/{{ row.stats.judged }}) · {{ row.stats.elapsed }}</span>
+            </div>
+            <div v-else class="cells" :style="{ gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))` }">
               <button v-for="(cell, i) in row.cells" :key="i" class="cell" :disabled="!cell.peak" :class="cell.peak?.status || 'empty'" :title="describe(cell)" :aria-label="`${names[row.id] || row.id} ${describe(cell)}`" :aria-pressed="isOpen(row.id, cell)" @click="show(row.id, cell)">
                 {{ cell.peak ? ({ miss: '×', unknown: '?', error: '!', pass: '', running: '…', skipped: '–' })[cell.peak.status] : '' }}
               </button>
@@ -266,7 +343,7 @@ async function run(id: string) {
               </div>
             </div>
             <p>{{ detail.note }}</p>
-            <small>{{ detail.model }} / {{ detail.effort || '默认' }} · {{ detail.manual ? '手动' : '自动' }} · {{ detail.elapsed }} ms · 输入 {{ detail.usage.input_tokens ?? '—' }} / 输出 {{ detail.usage.output_tokens ?? '—' }} · {{ detail.version }}</small>
+            <small>{{ saved.keys.find(k => k.id === detail?.keyId)?.name || (detail.keyId ? '原 Key 已移除' : '未记录 Key') }} · {{ detail.model }}<template v-if="detail.mappedModel && detail.mappedModel !== detail.model"> → {{ detail.mappedModel }}</template> / {{ detail.effort || '默认' }} · {{ detail.manual ? '手动' : '自动' }} · {{ detail.elapsed }} ms · 输入 {{ detail.usage.input_tokens ?? '—' }} / 输出 {{ detail.usage.output_tokens ?? '—' }} · {{ detail.version }}</small>
           </div>
         </template>
       </div>
@@ -280,7 +357,7 @@ async function run(id: string) {
           下一页
         </button>
       </div>
-    </div>
+    </template>
     <p v-else class="muted">
       保存包含账号的配置后，可查看记录并手动检测。
     </p>
@@ -291,6 +368,27 @@ async function run(id: string) {
 </template>
 
 <style scoped>
+.recent {
+  display: flex;
+  gap: 4px;
+}
+.recent .cell {
+  width: 23px;
+  height: 23px;
+  font-size: 12px;
+  padding: 0;
+}
+.compact {
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 720px) {
+  .recent .cell {
+    width: 18px;
+  }
+  .compact {
+    font-size: 12px;
+  }
+}
 .range {
   display: inline-flex;
   padding: 3px;

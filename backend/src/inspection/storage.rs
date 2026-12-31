@@ -213,6 +213,8 @@ mod tests {
                 },
                 manual: false,
                 model: "gpt-5.5".into(),
+                key_id: Some("fixture-key".into()),
+                mapped_model: Some("gpt-5.5".into()),
                 effort: None,
                 version: "v1".into(),
                 status: if i % 13 == 0 { "error" } else { "pass" }.into(),

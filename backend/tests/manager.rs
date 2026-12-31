@@ -604,3 +604,33 @@ async fn budget_refuses_partial_fingerprints_and_survives_restart_and_races() {
     assert_eq!(h.requests.len(), 1);
     assert!(!h.state.contains_key(&ledger_key("a")));
 }
+
+#[tokio::test]
+async fn comparable_history_preserves_unfiltered_cooldown_and_excludes_different_settings() {
+    let mut p = Peer::start().await;
+    let mut h = Fake {
+        ids: vec!["a".into()],
+        ..Fake::default()
+    };
+    let mut draft = h.setup(&mut p, false).await;
+    let (_, e) = h
+        .api(
+            &mut p,
+            "inspect",
+            Some(json!({"method":"sudoku","id":"a","revision":1})),
+        )
+        .await;
+    assert_eq!(e["version"], "v2");
+    assert_eq!(e["mappedModel"], "test");
+    assert_eq!(e["keyId"], "k");
+    let q = json!({"ids":["a"],"days":1,"same":true,"method":"sudoku"});
+    let (_, r) = h.api(&mut p, "history", Some(q.clone())).await;
+    assert_eq!(r["entries"]["a"][0]["method"], "sudoku");
+    draft["revision"] = json!(1);
+    draft["config"]["effort"] = json!("high");
+    assert_eq!(h.api(&mut p, "save", Some(draft)).await.0, 200);
+    let (_, r) = h.api(&mut p, "history", Some(q)).await;
+    assert_eq!(r["entries"]["a"], json!([]));
+    assert_eq!(r["last"]["a"], e["at"]);
+    assert_eq!(r["requests"], 0);
+}
