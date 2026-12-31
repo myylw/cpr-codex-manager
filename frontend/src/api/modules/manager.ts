@@ -4,6 +4,7 @@ export const styles = [{ id: 'capacity', name: '多号优先', hours: 4 }, { id:
 export const labels = { candy: '数字题 · 糖果', ding: '叮咚鸡', recurrence: '递推取余', digits: '排列计数', divisors: '因数个数', union: '集合容斥', trace: '程序推演', paths: '格点路径', sudoku: '四宫数独', fingerprint: '完整数字指纹' }
 export const outcomes = { pass: '符合预期', miss: '偏差', unknown: '证据不足', error: '请求失败', running: '检测中', skipped: '跳过' }
 export type Method = keyof typeof labels
+export const modes = { global: '全局同步', individual: '独立轮换', interval: '原有间隔' }
 export interface Config {
   rotation: boolean
   scope: { type: 'all' } | { type: 'groups' | 'fixed', ids: string[] }
@@ -12,6 +13,7 @@ export interface Config {
   hours: number
   minimum: number | null
   automatic: boolean
+  inspectionMode: keyof typeof modes
   dailyLimit: number | null
   interval: number
   key: string
@@ -39,9 +41,23 @@ export interface Overview {
   sync: number
   current: Preview
 }
-export interface Draft { config: Config, revision: number | null, ids: string[], add: number, omit: string | null }
+export interface WindowRange { start: number, end: number }
+export interface ForecastCell {
+  state: 'planned' | 'rest' | 'used' | 'cooldown' | 'due'
+  at: number | null
+  method: Method | null
+  replacement: boolean
+}
+export interface Forecast {
+  page: number
+  total: number
+  estimate: number
+  columns: (WindowRange & { method: Method | null })[]
+  rows: { id: string, cells: ForecastCell[], breaks: [number, number][] }[]
+}
+export interface Draft { forecastPage?: number, config: Config, revision: number | null, ids: string[], add: number, omit: string | null }
 export interface Access { allowed: string[], restricted: string[], target: string | null }
-export interface Report { access: Access | null, preview: Preview, ids: string[], authorized: string[] | null, styles: Summary[], accounts: Account[] }
+export interface Report { forecast: Forecast | null, access: Access | null, preview: Preview, ids: string[], authorized: string[] | null, styles: Summary[], accounts: Account[] }
 export interface Entry {
   at: number
   method: Method

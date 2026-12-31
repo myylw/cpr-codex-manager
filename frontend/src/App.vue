@@ -4,11 +4,12 @@ import { ZButton, ZConfigProvider } from '@codex-proxy/ui'
 import { zhHans } from '@codex-proxy/ui/locale'
 import { Activity, Check, Clock3, RefreshCw, Wrench } from '@lucide/vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { duration, hour, manager, seats, styles, time, total } from './api/modules/manager'
+import { duration, hour, manager, modes, seats, styles, time, total } from './api/modules/manager'
 import BudgetMeter from './components/BudgetMeter.vue'
 import Comparison from './components/Comparison.vue'
 import HelpTip from './components/HelpTip.vue'
 import History from './components/History.vue'
+import InspectionForecast from './components/InspectionForecast.vue'
 import ModelPicker from './components/ModelPicker.vue'
 import QuestionBank from './components/QuestionBank.vue'
 import QuotaTools from './components/QuotaTools.vue'
@@ -21,6 +22,8 @@ const saved = ref<Overview>()
 const config = ref<Config>()
 const report = ref<Report>()
 const tab = ref<'rotation' | 'check' | 'tools'>('rotation')
+const forecastPage = ref(0)
+const forecastRequest = computed(() => tab.value === 'check' && config.value?.inspectionMode !== 'interval' ? forecastPage.value : undefined)
 const error = ref('')
 const info = ref('')
 const pending = ref(false)
@@ -73,12 +76,16 @@ const invalid = computed(() => {
 const estimated = computed(() => {
   const r = report.value
   const c = config.value
-  if (!r || !c?.automatic || !r.authorized)
-    return 0
-  return r.authorized.reduce((sum, id) => {
+  if (!r || !c || !r.authorized || pending.value || invalid.value)
+    return null
+  if (c.inspectionMode !== 'interval')
+    return r.forecast?.estimate ?? null
+  if (!c.automatic)
+    return null
+  return Math.round(r.authorized.reduce((sum, id) => {
     const off = c.rotation ? total(r.preview.ranges[id] ?? []) : 0
     return sum + (24 - off / hour) / c.interval
-  }, 0)
+  }, 0))
 })
 function setStyle(s: typeof styles[number]) {
   if (config.value)
@@ -99,7 +106,7 @@ let timer: number | undefined
 function draft(): Draft {
   return { config: config.value!, revision: saved.value!.revision, ids: report.value?.ids ?? [], add: add.value, omit: omit.value }
 }
-watch([config, add, omit, catalogRevision], () => {
+watch([config, add, omit, catalogRevision, forecastRequest], () => {
   const n = ++generation
   info.value = ''
   error.value = ''
@@ -110,7 +117,7 @@ watch([config, add, omit, catalogRevision], () => {
   pending.value = true
   timer = window.setTimeout(async () => {
     try {
-      const r = await manager.preview(draft())
+      const r = await manager.preview({ ...draft(), forecastPage: forecastRequest.value })
       if (n === generation)
         report.value = r
     }
@@ -164,7 +171,7 @@ const poll = window.setInterval(async () => {
     const latest = await manager.overview()
     if (!refreshable() || generation !== marker)
       return
-    const preview = await manager.preview({ config: latest.config, revision: latest.revision, ids: [], add: 0, omit: null })
+    const preview = await manager.preview({ config: latest.config, revision: latest.revision, ids: [], add: 0, omit: null, forecastPage: forecastRequest.value })
     if (!refreshable() || generation !== marker)
       return
     stale.value = false
@@ -304,7 +311,7 @@ onMounted(() => void load())
                 </HelpTip>
               </h2>
               <small v-if="!settingsOpen" class="condition">
-                {{ selectedKey?.name }} · {{ config.model }} / {{ config.effort || '默认' }} · {{ config.automatic ? `每 ${config.interval} 小时` : '仅手动' }} · 今日预留 {{ saved.budget.used }}{{ config.dailyLimit ? ` / ${config.dailyLimit}` : '' }} 次
+                {{ selectedKey?.name }} · {{ config.model }} / {{ config.effort || '默认' }} · {{ config.automatic ? `${modes[config.inspectionMode]} · ${config.interval} 小时${config.inspectionMode === 'interval' ? '间隔' : '窗口'}` : '仅手动' }} · 今日预留 {{ saved.budget.used }}{{ config.dailyLimit ? ` / ${config.dailyLimit}` : '' }} 次
                 <template v-if="report && !pending"> · {{ report.authorized ? `授权 ${report.authorized.length}/${report.ids.length}` : '权限待核实' }}</template>
               </small>
               <div class="actions">
@@ -319,9 +326,29 @@ onMounted(() => void load())
                 <label for="cm-key">执行 Key<select id="cm-key" v-model="config.key"><option value="">请选择</option><option v-for="k in saved.keys" :key="k.id" :value="k.id" :disabled="!k.enabled">{{ k.name }}{{ k.enabled ? '' : ' · 已停用' }}</option></select></label>
                 <ModelPicker v-model="config.model" :client-key="config.key" @refresh="catalogRevision++" />
                 <label for="cm-effort">推理强度<select id="cm-effort" v-model="config.effort"><option :value="null">默认</option><option v-for="v in ['low', 'medium', 'high', 'xhigh', 'max']" :key="v">{{ v }}</option></select></label>
-                <label for="cm-interval">每 <input id="cm-interval" v-model.number="config.interval" type="number" min="1" max="168"> 小时</label>
               </div>
-              <BudgetMeter v-model="config.dailyLimit" :budget="saved.budget" :estimated="config.automatic && report?.authorized ? Math.round(estimated) : null" />
+              <div class="controls">
+                <div class="actions">
+                  <label for="cm-inspection-mode">
+                    轮换策略<select id="cm-inspection-mode" v-model="config.inspectionMode">
+                      <option value="global">全局同步 · 推荐</option>
+                      <option value="individual">独立轮换</option>
+                      <option value="interval">原有间隔 · 独立轮换</option>
+                    </select>
+                  </label>
+                  <HelpTip label="轮换策略">
+                    全局同步时，所有账号在同一窗口使用同一道题。独立轮换时，每个账号按自己的进度换题。原有间隔保留旧版行为，按上次检测时间推算下次巡检，不使用窗口。
+                  </HelpTip>
+                </div>
+                <div class="actions">
+                  <label for="cm-interval">{{ config.inspectionMode === 'interval' ? '巡检间隔' : '窗口长度' }} <input id="cm-interval" v-model.number="config.interval" type="number" min="1" max="168"> 小时</label>
+                  <HelpTip label="巡检周期">
+                    每个窗口内，每个账号最多自动检测一次，在值班时段内随机错开，前后至少相隔 60 分钟。1 小时窗口为各账号固定分钟偏移。按 UTC+8 连续分窗，页面显示本地时间。原有间隔模式按实际经过的小时数执行。
+                  </HelpTip>
+                </div>
+                <small v-if="config.inspectionMode !== 'interval'">值班时段内随机巡检 · 每号每窗最多 1 次</small>
+              </div>
+              <BudgetMeter v-model="config.dailyLimit" :budget="saved.budget" :estimated="estimated" :windowed="config.inspectionMode !== 'interval'" />
               <QuestionBank v-model="config.methods" :questions="saved.questions" />
               <div v-if="report && config.key && config.model" class="note">
                 <span v-if="report.access?.target && report.access.target !== config.model">全局映射至 {{ report.access.target }} · </span>
@@ -331,12 +358,13 @@ onMounted(() => void load())
                 </template>
               </div>
             </template>
+            <InspectionForecast v-if="report?.forecast && config.inspectionMode !== 'interval' && !invalid" :plan="report.forecast" :automatic="config.automatic" :names="names" :dirty="dirty || simulation" :pending="pending" @page="forecastPage = $event" />
           </section>
         </fieldset>
         <p v-else-if="busy">
           正在读取账号目录…
         </p>
-        <Comparison v-if="saved && tab === 'check'" :saved="saved" :names="names" :dirty="dirty || busy || pending || simulation || checking" :authorized="report?.authorized ?? null" @busy="checking = $event" @complete="!dirty && !simulation && !checking && load()" />
+        <Comparison v-if="saved && tab === 'check'" :saved="saved" :names="names" :dirty="dirty || busy || pending || simulation || checking" :authorized="report?.authorized ?? null" @busy="checking = $event" @changed="catalogRevision++" @complete="!dirty && !simulation && !checking && load()" />
         <History v-if="saved && tab === 'check'" :saved="saved" :names="names" :dirty="dirty || busy || pending || simulation || checking" :authorized="report?.authorized ?? null" :restricted="report?.access?.restricted ?? []" @busy="checking = $event" @changed="load()" />
       </template>
     </main>

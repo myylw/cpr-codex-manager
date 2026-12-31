@@ -1,6 +1,7 @@
 //! 账号共享冷却记录。先以宿主版本认领，再执行，进程中断不重放。
 pub mod budget;
 pub mod comparison;
+pub mod forecast;
 pub mod storage;
 pub mod windows;
 use crate::{

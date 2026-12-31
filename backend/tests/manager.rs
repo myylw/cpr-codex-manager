@@ -866,3 +866,59 @@ async fn window_activation_checks_host_then_claims_the_normal_slot_once() {
         assert_eq!(h.requests.len(), 1);
     }
 }
+
+#[tokio::test]
+async fn forecast_is_paged_stable_and_never_sends_or_claims_a_probe() {
+    let mut p = Peer::start().await;
+    let mut h = Fake {
+        ids: (0..12).map(|i| format!("test-{i:02}")).collect(),
+        ..Fake::default()
+    };
+    let mut d = h.setup(&mut p, false).await;
+    d["revision"] = json!(1);
+    d["config"]["inspectionMode"] = json!("global");
+    d["config"]["interval"] = json!(4);
+    d["config"]["rotation"] = json!(false);
+    d["config"]["automatic"] = json!(true);
+    assert_eq!(h.api(&mut p, "save", Some(d.clone())).await.0, 200);
+    d["revision"] = json!(2);
+    d["forecastPage"] = json!(0);
+    let before = h.state.clone();
+    let (code, response) = h.api(&mut p, "preview", Some(d.clone())).await;
+    assert_eq!(code, 200, "{response}");
+    let plan = &response["forecast"];
+    assert_eq!(plan["total"], 12);
+    assert_eq!(plan["estimate"], 72);
+    assert_eq!(plan["rows"].as_array().unwrap().len(), 10);
+    let cols = plan["columns"].as_array().unwrap();
+    assert_eq!(cols.len(), 6);
+    for row in plan["rows"].as_array().unwrap() {
+        for (i, c) in row["cells"].as_array().unwrap().iter().enumerate() {
+            let at = c["at"].as_i64().unwrap();
+            assert!(
+                (cols[i]["start"].as_i64().unwrap()..cols[i]["end"].as_i64().unwrap())
+                    .contains(&at)
+            );
+            assert_eq!(c["method"], cols[i]["method"]);
+        }
+    }
+    drop(p);
+    let mut p = Peer::start().await;
+    let copy = h.api(&mut p, "preview", Some(d.clone())).await.1;
+    assert_eq!(
+        copy["forecast"]["rows"][0]["cells"][2],
+        plan["rows"][0]["cells"][2]
+    );
+    d["forecastPage"] = json!(1);
+    let page = h.api(&mut p, "preview", Some(d.clone())).await.1;
+    assert_eq!(page["forecast"]["rows"].as_array().unwrap().len(), 2);
+    d["config"]["inspectionMode"] = json!("individual");
+    let independent = h.api(&mut p, "preview", Some(d)).await.1;
+    assert!(independent["forecast"]["columns"][0]["method"].is_null());
+    assert_eq!(
+        independent["forecast"]["rows"][0]["cells"][0]["method"],
+        "candy"
+    );
+    assert_eq!(h.state, before);
+    assert!(h.requests.is_empty());
+}

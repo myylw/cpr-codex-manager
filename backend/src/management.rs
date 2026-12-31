@@ -1,6 +1,6 @@
 use crate::{
     host::{self, Account},
-    inspection::{self, Origin, Sync, comparison},
+    inspection::{self, Origin, Sync, comparison, forecast},
     model::Method,
     policy::{Config, DAY, LIMIT, Plan},
 };
@@ -71,6 +71,8 @@ struct Draft {
     add: usize,
     #[serde(default)]
     omit: Option<String>,
+    #[serde(rename = "forecastPage")]
+    forecast_page: Option<usize>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -225,9 +227,20 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
                 let revision = host::put(h, "plan", &plan, rev).await?;
                 Ok(json!({"revision":revision}))
             } else {
+                let inputs = if let (Some(page), Ok(a)) = (d.forecast_page, &auth)
+                    && d.config.inspection_mode != crate::policy::InspectionMode::Interval
+                    && !d.config.methods.is_empty()
+                    && !a.allowed.is_empty()
+                {
+                    let saved = if plan == old { rev } else { None };
+                    Some(forecast::load(h, &plan, &a.allowed, page, saved).await?)
+                } else {
+                    None
+                };
                 // 大名单的时间线计算不能占用 SDK 的异步会话线程。
                 tokio::task::spawn_blocking(move||{
                 let active = plan.preview(at);
+                let forecast=inputs.map(|data|forecast::project(&plan,at,data));
                 let styles = [4, 8, 12].map(|hours| {
                     let mut c = plan.config.clone();
                     c.hours = hours;
@@ -238,7 +251,7 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
                     json!({"low":p.low,"high":p.high,"duration":p.duration})
                 });
                 Ok(
-                    json!({"preview":active,"ids":real,"authorized":auth.as_ref().ok().map(|a|&a.allowed),"access":auth.ok(),"styles":styles,"accounts":accounts}),
+                    json!({"forecast":forecast,"preview":active,"ids":real,"authorized":auth.as_ref().ok().map(|a|&a.allowed),"access":auth.ok(),"styles":styles,"accounts":accounts}),
                 )
                 }).await.map_err(|_|host::invalid())?
             }

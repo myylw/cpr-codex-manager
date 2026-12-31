@@ -58,13 +58,26 @@ impl Calendar {
             },
         }
     }
+    pub(super) fn breaks(&self, id: &str) -> &[[i64; 2]] {
+        self.off.get(id).map_or(&[], Vec::as_slice)
+    }
     pub fn schedule(&self, plan: &Plan, id: &str, w: Window, state: Timing) -> Option<i64> {
         if state.automatic >= w.start {
             return None;
         }
-        let off = self.off.get(id).map_or(&[][..], Vec::as_slice);
+        let off = self.breaks(id);
         let since = plan.rows.get(id)?.since;
         self.pick(id, w, off, since, state.ready)
+    }
+
+    // 原计划点已经过去时，等待本窗内下一次可调度时机。
+    pub(super) fn after(&self, id: &str, w: Window, mut at: i64) -> Option<i64> {
+        for &[a, b] in self.breaks(id) {
+            if a <= at && at < b {
+                at = b;
+            }
+        }
+        (at < w.end).then_some(at)
     }
 
     // 按每段长度分配概率，给宿主维护留出余量。短暂值班优先用段首。

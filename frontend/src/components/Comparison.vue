@@ -5,7 +5,7 @@ import { labels, manager, outcomes, time } from '@/api/modules/manager'
 import HelpTip from './HelpTip.vue'
 
 const props = defineProps<{ saved: Overview, names: Record<string, string>, authorized: string[] | null, dirty: boolean }>()
-const emit = defineEmits<{ busy: [v: boolean], complete: [] }>()
+const emit = defineEmits<{ busy: [v: boolean], complete: [], changed: [] }>()
 const open = ref(false)
 const editing = ref(false)
 const waiting = ref(false)
@@ -99,11 +99,13 @@ async function action(kind: 'preview' | 'start' | 'stop') {
     else if (kind === 'start' && preview.value?.batch) {
       const result = await manager.compareStart({ ...draft, ids: queued.value, target: preview.value.batch.target, serial: preview.value.serial })
       batch.value = result.batch
+      emit('changed')
       preview.value = undefined
       editing.value = false
     }
     else if (kind === 'stop' && batch.value) {
       batch.value = (await manager.stop(batch.value.id)).batch
+      emit('changed')
     }
   }
   catch (e) {
@@ -123,7 +125,7 @@ async function action(kind: 'preview' | 'start' | 'stop') {
       <div class="actions">
         <h2>
           同题横评<HelpTip label="同题横评">
-            同一 Key、请求模型、推理强度和题目版本，每号独立会话。下轮同题替换各账号下次到期的自动巡检，等待上限为巡检间隔加 24 小时。本轮加测从下次维护开始，最多等待 30 分钟。保存新设置或名单变化会停止等待中的任务。已发出的请求会继续执行。只保留最近一组汇总，单号记录仍保留 30 天。
+            同一 Key、请求模型、推理强度和题目版本，每号独立会话。下轮同题替换各账号下一次可执行的自动巡检，不改变全局窗口节奏或独立轮换进度。等待上限为巡检周期加 24 小时。本轮加测从下次维护开始，最多等待 30 分钟。保存新设置或名单变化会停止等待中的任务。已发出的请求会继续执行。只保留最近一组汇总，单号记录仍保留 30 天。
           </HelpTip>
         </h2>
         <small v-if="batch && !editing">{{ labels[batch.method] }} · 已处理 {{ done }}/{{ rows.length }} · 符合 {{ passed }} · 跳过 {{ skipped }}</small>

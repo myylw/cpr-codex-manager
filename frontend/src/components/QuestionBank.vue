@@ -13,7 +13,7 @@ const open = ref(false)
 
 <template>
   <div class="line">
-    <b>自动轮换题目<HelpTip label="自动轮换题目">每次巡检只发一道轻量题。每个账号按所选题目轮换，手动指纹不参与轮换。叮咚鸡是接梗测试，单次未命中不能判断模型能力。</HelpTip> <small>已选 {{ methods.length }} / {{ questions.length }}</small></b>
+    <b>自动轮换题目<HelpTip label="自动轮换题目">每次巡检只发一道轻量题，按勾选顺序循环。全局同步按时间窗口换题，独立轮换按每个账号的进度换题。手动检测和临时横评不推进独立轮换。叮咚鸡是接梗测试，单次未命中不能判断模型能力。</HelpTip> <small>已选 {{ methods.length }} / {{ questions.length }}</small></b>
     <button type="button" :aria-expanded="open" @click="open = !open">
       {{ open ? '收起题面' : '查看题面' }}
     </button>
@@ -34,6 +34,16 @@ const open = ref(false)
 </template>
 
 <style scoped>
+.order {
+  background: var(--tint);
+  color: var(--brand);
+  border-radius: 50%;
+  font-size: 12px;
+  text-align: center;
+  width: 18px;
+  line-height: 18px;
+  font-weight: 600;
+}
 .question {
   display: grid;
   gap: 10px;

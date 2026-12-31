@@ -69,6 +69,13 @@ pub struct View {
     serial: Option<u64>,
 }
 
+impl View {
+    pub(super) fn replacement(&self, id: &str) -> Option<(Method, i64)> {
+        let b = self.batch.as_ref()?;
+        (b.mode == Mode::Next && b.rows.get(id)?.waiting()).then_some((b.method, b.expires_at))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
