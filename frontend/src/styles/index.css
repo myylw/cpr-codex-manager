@@ -210,6 +210,17 @@ strong {
   font-weight: 620;
   letter-spacing: -0.02em;
 }
+.cards strong small {
+  display: inline-block;
+  white-space: nowrap;
+}
+.cards strong {
+  word-break: keep-all;
+}
+b:has(> .help) {
+  display: inline-flex;
+  align-items: center;
+}
 .metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -410,9 +421,7 @@ button.action {
     flex-wrap: wrap;
     justify-content: space-between;
   }
-  .cards strong small {
-    display: none;
-  }
+
   nav button {
     padding: 6px 8px;
   }

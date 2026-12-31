@@ -3,6 +3,8 @@ import type { Preview } from '@/api/modules/manager'
 import { computed, ref, watch } from 'vue'
 import { duration, hour, seats, time, total } from '@/api/modules/manager'
 
+import HelpTip from './HelpTip.vue'
+
 const props = defineProps<{ p: Preview, names: Record<string, string>, target: number, simulated: boolean, active: boolean }>()
 const ids = computed(() => Object.keys(props.p.ranges))
 const next = computed(() => Object.values(props.p.ranges).flat(2).filter(t => t > props.p.at && t < props.p.at + 24 * hour).sort((a, b) => a - b)[0])
@@ -15,21 +17,25 @@ function position(ms: number) {
   return `${ms / (24 * hour) * 100}%`
 }
 function span(id: string) {
-  return props.p.ranges[id]!.map(([a, b]) => `${time(a)} – ${time(b)}`).join('、') || '全天值班'
+  return props.p.ranges[id]!.map(([a, b]) => `休息 ${time(a)} – ${time(b)}`).join('、') || '全天值班'
 }
 </script>
 
 <template>
   <div class="line">
-    <h2>未来 24 小时 <small>{{ simulated ? '模拟名单' : active ? '保存后按此计划执行' : '轮休关闭 · 仅预览' }}</small></h2>
+    <h2>
+      未来 24 小时<HelpTip label="未来 24 小时">
+        按本地时间展示排班。休息时优先暂停接新会话，已有绑定可以继续。其他账号都忙时允许提前补位。名单变化当天休息可能缩短。实际可用人数还受 CPR 的启停、原生排班、并发和额度限制。
+      </HelpTip><small v-if="simulated || !active">{{ simulated ? '模拟名单' : '轮休关闭 · 仅预览' }}</small>
+    </h2>
     <div class="legend">
       <span><i class="active" />值班</span><span><i class="rest" />休息</span>
     </div>
   </div>
   <div class="metrics">
     <div><small>参与账号</small><strong>{{ ids.length }}</strong></div>
-    <div><small>同时值班</small><strong>{{ seats(p) }}</strong></div>
-    <div><small>稳定后每号休息</small><strong>{{ duration(p.duration) }}</strong></div>
+    <div><small>计划同时值班</small><strong>{{ seats(p) }}</strong></div>
+    <div><small>每号每日预计休息</small><strong>{{ duration(p.duration) }}</strong></div>
     <div><small>下次交接</small><strong>{{ next ? time(next) : '—' }}</strong></div>
   </div>
   <p v-if="!ids.length" class="hint">
@@ -65,7 +71,4 @@ function span(id: string) {
       下一页
     </button>
   </div>
-  <p class="muted">
-    休息期间暂停接新会话，已有绑定可以继续。名单变化当天，实际排休可能短于目标。起停、并发和额度仍受宿主限制。
-  </p>
 </template>

@@ -5,6 +5,7 @@ import { zhHans } from '@codex-proxy/ui/locale'
 import { Activity, Check, Clock3, RefreshCw } from '@lucide/vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { duration, hour, labels, manager, seats, styles, time, total } from './api/modules/manager'
+import HelpTip from './components/HelpTip.vue'
 import History from './components/History.vue'
 import Timeline from './components/Timeline.vue'
 
@@ -41,7 +42,7 @@ const groups = computed(() => {
   }
   return [...ids].sort((a, b) => (saved.value?.groups?.[a] ?? a).localeCompare(saved.value?.groups?.[b] ?? b, 'zh-CN'))
 })
-const inactive = computed(() => accounts.value.filter(a => !a.enabled).length)
+const inactive = computed(() => new Set(accounts.value.filter(a => !a.enabled).map(a => a.id)))
 const invalid = computed(() => {
   const c = config.value
   if (!c)
@@ -204,17 +205,23 @@ onMounted(() => void load())
       <fieldset v-if="config && saved" :disabled="busy || checking">
         <section>
           <div class="line">
-            <label for="cm-scope">
-              <b>账号范围</b>
-              <select id="cm-scope" :value="config.scope.type" @change="selectScope">
-                <option value="all">全部 OpenAI OAuth 账号</option><option value="groups">按分组跟随</option><option value="fixed">固定名单</option>
+            <div class="line">
+              <b><span id="cm-scope-label">账号范围</span><HelpTip label="账号范围">轮休和巡检共用此范围。停用的账号不参与，重新启用后按原有选择加入。分组和全部账号会自动跟随目录变化。</HelpTip></b>
+              <select id="cm-scope" aria-labelledby="cm-scope-label" :value="config.scope.type" @change="selectScope">
+                <option value="all">
+                  全部 OpenAI OAuth 账号
+                </option><option value="groups">
+                  按分组跟随
+                </option><option value="fixed">
+                  固定名单
+                </option>
               </select>
-            </label>
-            <small>轮休与巡检共用 · 已选 {{ report?.ids.length ?? '—' }} 个可用账号 · 目录中 {{ inactive }} 个已停用</small>
+            </div>
+            <small>已选 {{ report?.ids.length ?? '—' }} 个已启用账号 · 目录中 {{ inactive.size }} 个已停用</small>
           </div>
           <div v-if="config.scope.type !== 'all'" class="choices">
             <label v-for="id in config.scope.type === 'groups' ? groups : accounts.map(a => a.id)" :key="id" :for="`cm-member-${id}`">
-              <input :id="`cm-member-${id}`" v-model="config.scope.ids" type="checkbox" :value="id"><span v-if="config.scope.type === 'groups'" :title="id">{{ saved.groups?.[id] || id }} <small>· {{ groupSizes.get(id) ?? 0 }} 个可用</small></span><span v-else :title="id">{{ names[id] || id }}</span>
+              <input :id="`cm-member-${id}`" v-model="config.scope.ids" type="checkbox" :value="id"><span v-if="config.scope.type === 'groups'" :title="id">{{ saved.groups?.[id] || id }} <small>· {{ groupSizes.get(id) ?? 0 }} 个已启用</small></span><span v-else :title="id">{{ names[id] || id }}<small v-if="inactive.has(id)"> · 已停用</small></span>
             </label>
             <small v-if="!config.scope.ids.length">未选择成员，空范围不会匹配任何账号。</small>
           </div>
@@ -222,18 +229,22 @@ onMounted(() => void load())
         <template v-if="tab === 'rotation'">
           <section>
             <div class="line">
-              <h2>轮休策略</h2><label for="cm-rotation"><input id="cm-rotation" v-model="config.rotation" type="checkbox" class="switch">{{ config.rotation ? '启用轮休' : '轮休关闭' }}</label>
+              <h2>
+                轮休策略<HelpTip label="轮休策略">
+                  每个预设给出单个账号每天的休息目标。调高最低值班人数可能缩短休息时间。再次选择预设可恢复默认值。
+                </HelpTip>
+              </h2><label for="cm-rotation"><input id="cm-rotation" v-model="config.rotation" type="checkbox" class="switch">{{ config.rotation ? '启用轮休' : '轮休关闭' }}</label>
             </div>
             <div class="cards">
               <button v-for="(s, i) in styles" :key="s.id" :class="{ selected: config.style === s.id }" :aria-pressed="config.style === s.id" @click="setStyle(s)">
                 <span class="line"><b>{{ s.name }} <em v-if="s.id === 'balanced'">推荐</em></b><Check v-if="config.style === s.id" :size="16" /></span>
-                <strong>{{ s.hours }} 小时<small> / 每天</small></strong>
-                <small v-if="report?.styles[i]">值班 {{ seats(report.styles[i]!) }} 个 · 可排 {{ duration(report.styles[i]!.duration) }}</small>
+                <strong><small>每号每天休息</small> {{ s.hours }} 小时</strong>
+                <small v-if="report?.styles[i]">同时值班 {{ seats(report.styles[i]!) }} 个<template v-if="report.styles[i]!.duration < s.hours * hour"> · 每号最多休息 {{ duration(report.styles[i]!.duration) }}</template></small>
                 <small v-if="config.style === s.id && (config.hours !== s.hours || config.minimum !== null)">已微调 · 点此恢复</small>
               </button>
             </div>
             <div class="controls">
-              <label for="cm-hours">每号休息目标 <input id="cm-hours" v-model.number="config.hours" type="range" min="0" max="16" step="1"><b>{{ config.hours }} 小时</b></label>
+              <label for="cm-hours">每号每日休息目标 <input id="cm-hours" v-model.number="config.hours" type="range" min="0" max="16" step="1"><b>{{ config.hours }} 小时</b></label>
               <label for="cm-mode">至少值班<select id="cm-mode" :value="config.minimum === null ? 'auto' : 'manual'" @change="config.minimum = ($event.target as HTMLSelectElement).value === 'auto' ? null : Math.max(1, report?.preview.minimum ?? 1)"><option value="auto">自动跟随人数</option><option value="manual">手动指定</option></select></label>
               <label v-if="config.minimum !== null" for="cm-minimum"><input id="cm-minimum" v-model.number="config.minimum" aria-label="最低人数" type="number" min="1" max="500"> 个账号</label>
             </div>
@@ -247,7 +258,7 @@ onMounted(() => void load())
               已保存方案 · {{ saved.config.rotation ? `值班 ${seats(saved.current)} 个，每号休息 ${duration(saved.current.duration)}` : '轮休关闭' }}
             </p>
             <div class="controls simulate">
-              <b>名单试算</b>
+              <b>名单试算<HelpTip label="名单试算">临时增减账号以预览排班变化。试算不会修改真实名单或已保存的策略。</HelpTip></b>
               <label for="cm-add">增加 <input id="cm-add" v-model.number="add" type="number" min="0" max="100"> 个账号</label>
               <label for="cm-omit">临时移出<select id="cm-omit" v-model="omit"><option :value="null">无</option><option v-for="id in report?.ids" :key="id" :value="id">{{ names[id] }}</option></select></label>
               <button v-if="simulation" @click="reset">
@@ -258,7 +269,11 @@ onMounted(() => void load())
         </template>
         <section v-else>
           <div class="line">
-            <h2>检测设置</h2><label for="cm-automatic"><input id="cm-automatic" v-model="config.automatic" class="switch" type="checkbox">{{ config.automatic ? '自动巡检开启' : '自动巡检关闭' }}</label>
+            <h2>
+              检测设置<HelpTip label="检测设置">
+                自动巡检每次轮换一道已选题目，休息时跳过。答错或超时不重试，结果不改变排班。手动和自动共享每号 60 分钟冷却。巡检通过 CPR 发送，沿用账号的代理配置。
+              </HelpTip>
+            </h2><label for="cm-automatic"><input id="cm-automatic" v-model="config.automatic" class="switch" type="checkbox">{{ config.automatic ? '自动巡检开启' : '自动巡检关闭' }}</label>
           </div>
           <div class="controls">
             <label for="cm-key">执行 Key<select id="cm-key" v-model="config.key"><option value="">请选择</option><option v-for="k in saved.keys" :key="k.id" :value="k.id" :disabled="!k.enabled">{{ k.name }}{{ k.enabled ? '' : ' · 已停用' }}</option></select></label>
@@ -271,9 +286,6 @@ onMounted(() => void load())
               <label v-if="id !== 'fingerprint'" :for="`cm-method-${id}`"><input :id="`cm-method-${id}`" v-model="config.methods" type="checkbox" :value="id">{{ name }}</label>
             </template>
           </div>
-          <p class="muted">
-            每号轮流抽取已选题目，每次 1 题。休息时跳过，答错或超时均不重试。手动和自动共享 60 分钟冷却，结果不改变排班。
-          </p>
           <div v-if="report && config.key && config.model" class="note">
             {{ report.authorized ? `Key 已授权 ${report.authorized.length} / ${report.ids.length} 个账号` : '暂时无法核验权限' }}<span v-if="config.automatic && report.authorized"> · 预计每天约 {{ Math.round(estimated) }} 次轻量请求（按值班时长估算）</span>
           </div>
