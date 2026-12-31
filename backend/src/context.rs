@@ -65,6 +65,12 @@ pub fn request(
                     .replace("%s", &now.format("%Y-%m-%d").to_string()),
             )],
         ));
+    } else if !instructions.is_empty() {
+        input.push(message(
+            format!("msg_{}", Uuid::now_v7()),
+            "developer",
+            vec![("generic.developer_instructions".into(), instructions.into())],
+        ));
     }
     input.push(message(
         format!("msg_{}", Uuid::now_v7()),
@@ -177,11 +183,13 @@ mod tests {
             .unwrap();
         assert!(env.contains("<environment_context>") && !env.contains("%s"));
         assert_eq!(input.last().unwrap()["content"][0]["text"], "challenge");
-        let light = request("a", "test", None, "ignored", "叮咚鸡", false);
-        assert_eq!(light["input"].as_array().unwrap().len(), 1);
-        assert_eq!(light["input"][0]["role"], "user");
+        let light = request("a", "test", None, "独立接梗", "叮咚鸡", false);
+        assert_eq!(light["input"].as_array().unwrap().len(), 2);
+        assert_eq!(light["input"][0]["role"], "developer");
+        assert_eq!(light["input"][0]["content"][0]["text"], "独立接梗");
+        assert_eq!(light["input"][1]["role"], "user");
         assert_eq!(
-            light["input"][0]["content"],
+            light["input"][1]["content"],
             json!([{"type":"input_text","text":"叮咚鸡"}])
         );
     }

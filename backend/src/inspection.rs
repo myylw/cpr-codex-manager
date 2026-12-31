@@ -169,11 +169,7 @@ pub async fn inspect(
         manual: manual.is_some(),
         model: c.model.clone(),
         effort: c.effort,
-        version: if method == Method::Fingerprint {
-            crate::detector::revision().into()
-        } else {
-            "v1".into()
-        },
+        version: method.version().into(),
         status: "running".into(),
         note: "已认领，等待结果".into(),
         elapsed: 0,

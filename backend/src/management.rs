@@ -160,8 +160,12 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
                 .await
                 .map_err(|_| host::invalid())?;
             let (sync, _) = host::get::<Sync>(h, "sync").await?;
+            let questions=Method::LIGHT.map(|method|{
+                let (prompt,expected)=crate::model::question(method);
+                json!({"method":method,"version":method.version(),"context":method.instructions(),"prompt":prompt,"expected":expected})
+            });
             Ok(
-                json!({"revision":rev,"config":old.config,"accounts":accounts,"availability":availability,"groups":groups,"keys":keys,"sync":sync.at,"current":current}),
+                json!({"questions":questions,"revision":rev,"config":old.config,"accounts":accounts,"availability":availability,"groups":groups,"keys":keys,"sync":sync.at,"current":current}),
             )
         }
         ("POST", "preview" | "save") => {

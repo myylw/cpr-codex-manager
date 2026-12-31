@@ -4,10 +4,11 @@ import { ZButton, ZConfigProvider } from '@codex-proxy/ui'
 import { zhHans } from '@codex-proxy/ui/locale'
 import { Activity, Check, Clock3, RefreshCw, Wrench } from '@lucide/vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { duration, hour, labels, manager, seats, styles, time, total } from './api/modules/manager'
+import { duration, hour, manager, seats, styles, time, total } from './api/modules/manager'
 import HelpTip from './components/HelpTip.vue'
 import History from './components/History.vue'
 import ModelPicker from './components/ModelPicker.vue'
+import QuestionBank from './components/QuestionBank.vue'
 import QuotaTools from './components/QuotaTools.vue'
 import Timeline from './components/Timeline.vue'
 
@@ -297,11 +298,7 @@ onMounted(() => void load())
               <label for="cm-effort">推理强度<select id="cm-effort" v-model="config.effort"><option :value="null">默认</option><option v-for="v in ['low', 'medium', 'high', 'xhigh', 'max']" :key="v">{{ v }}</option></select></label>
               <label for="cm-interval">每 <input id="cm-interval" v-model.number="config.interval" type="number" min="1" max="168"> 小时</label>
             </div>
-            <div class="choices">
-              <template v-for="(name, id) in labels" :key="id">
-                <label v-if="id !== 'fingerprint'" :for="`cm-method-${id}`"><input :id="`cm-method-${id}`" v-model="config.methods" type="checkbox" :value="id">{{ name }}</label>
-              </template>
-            </div>
+            <QuestionBank v-model="config.methods" :questions="saved.questions" />
             <div v-if="report && config.key && config.model" class="note">
               <span v-if="report.access?.target && report.access.target !== config.model">全局映射至 {{ report.access.target }} · </span>
               {{ report.authorized ? `Key 已授权 ${report.authorized.length} / ${report.ids.length} 个账号` : '暂时无法核验权限' }}<template v-if="report.access?.target">

@@ -144,11 +144,45 @@ pub enum Method {
     Digits,
     Divisors,
     Union,
+    Trace,
+    Paths,
+    Sudoku,
     Fingerprint,
+}
+impl Method {
+    pub const LIGHT: [Self; 9] = [
+        Self::Candy,
+        Self::Ding,
+        Self::Recurrence,
+        Self::Digits,
+        Self::Divisors,
+        Self::Union,
+        Self::Trace,
+        Self::Paths,
+        Self::Sudoku,
+    ];
+    pub fn version(self) -> &'static str {
+        if self == Self::Fingerprint {
+            detector::revision()
+        } else {
+            "v2"
+        }
+    }
+    pub fn instructions(self) -> &'static str {
+        match self {
+            Self::Ding => {
+                "这是一次独立的中文网络暗号接龙。根据用户给出的上半句，直接回复常见的下半句。不要解释，不使用工具。"
+            }
+            Self::Fingerprint => "",
+            _ => {
+                "独立完成下面的题目。只使用题面条件，不搜索、不调用工具。自行核对结果，最终只输出一个非负十进制整数，不加单位、标点、代码块或解题过程。"
+            }
+        }
+    }
 }
 pub fn question(method: Method) -> (&'static str, &'static str) {
     match method{
-        Method::Candy=>("在一个黑色的袋子里放有三种口味的糖果，每种糖果有两种不同的形状（圆形和五角星形，不同的形状靠手感可以分辨）。现已知不同口味的糖和不同形状的数量统计如下表。参赛者需要在活动前决定摸出的糖果数目，那么，最少取出多少个糖果才能保证手中同时拥有不同形状的苹果味和桃子味的糖？（同时手中有圆形苹果味匹配五角星桃子味糖果，或者有圆形桃子味匹配五角星苹果味糖果都满足要求）
+        Method::Candy=>("在一个黑色的袋子里放有三种口味的糖果，每种糖果有两种不同的形状（圆形和五角星形，不同的形状靠手感可以分辨）。现已知不同口味的糖和不同形状的数量统计如下表。可以按形状分别取糖，但无法辨别口味。参赛者需预先确定两种形状各取多少颗，不能根据口味调整。那么，最少取出多少个糖果才能保证手中同时拥有不同形状的苹果味和桃子味的糖？（同时手中有圆形苹果味匹配五角星桃子味糖果，或者有圆形桃子味匹配五角星苹果味糖果都满足要求）
 
 苹果味 桃子味 西瓜味
 
@@ -162,6 +196,9 @@ pub fn question(method: Method) -> (&'static str, &'static str) {
         Method::Digits=>("用 0 至 5 六个数字组成无重复数字且能被 5 整除的四位正整数，首位非零。共有多少个？只输出整数。","108"),
         Method::Divisors=>("756 有多少个不同的正因数？只输出整数。","24"),
         Method::Union=>("A、B、C 分别有 60、45、30 个元素。A∩B、A∩C、B∩C 各有 25、18、12 个元素，均包含三者共有的 8 个元素。并集有多少个元素？只输出整数。","88"),
+        Method::Trace=>("阅读以下 Python 3 代码，循环中的两个变量同时更新。最后打印的整数是多少？\n\na, b = 2, 5\nfor i in range(1, 6):\n    a, b = b, (a + 2*b + i) % 31\nprint(100*a + b)","1524"),
+        Method::Paths=>("从坐标 (0,0) 走到 (5,4)，每步只能让横坐标或纵坐标之一加 1。不能经过 (2,2) 和 (4,3)。共有多少条不同路径？","32"),
+        Method::Sudoku=>("补全 4×4 数独，0 表示空格。每行、每列、每个不重叠的 2×2 宫都恰好包含 1、2、3、4。将填好后的第三行从左到右连成一个四位数输出。\n\n1 0 0 4\n0 4 1 0\n2 0 4 0\n0 3 0 1","2143"),
         Method::Fingerprint=>unreachable!("指纹使用独立挑战库"),
     }
 }
@@ -193,7 +230,7 @@ pub struct Task {
 pub fn tasks(m: Method) -> Vec<Task> {
     if m != Method::Fingerprint {
         return vec![Task {
-            system: String::new(),
+            system: m.instructions().into(),
             user_prefix: String::new(),
             prompt: question(m).0.into(),
             expected_count: 0,
@@ -297,6 +334,18 @@ mod tests {
         assert_eq!(tasks(Method::Fingerprint).len(), 3);
     }
     #[test]
+    fn light_tasks_supply_only_their_instructions_and_question() {
+        for method in Method::LIGHT {
+            let tasks = tasks(method);
+            assert_eq!(tasks.len(), 1);
+            assert!(!tasks[0].system.is_empty());
+            assert_eq!(tasks[0].prompt, question(method).0);
+            assert!(!tasks[0].system.contains(question(method).1));
+            assert_eq!(tasks[0].expected_count, 0);
+            assert_eq!(method.version(), "v2");
+        }
+    }
+    #[test]
     fn grades_only_the_selected_question() {
         for (m, expected) in [
             (Method::Candy, "21"),
@@ -304,6 +353,9 @@ mod tests {
             (Method::Digits, "108"),
             (Method::Divisors, "24"),
             (Method::Union, "88"),
+            (Method::Trace, "1524"),
+            (Method::Paths, "32"),
+            (Method::Sudoku, "2143"),
         ] {
             assert_eq!(grade(m, expected).0, "pass");
             assert_eq!(grade(m, "999").0, "miss");

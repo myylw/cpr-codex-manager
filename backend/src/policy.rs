@@ -82,7 +82,7 @@ impl Config {
             && self.key.len() <= 256
             && self.model.trim() == self.model
             && !self.model.chars().any(char::is_control)
-            && self.methods.len() <= 6
+            && self.methods.len() <= Method::LIGHT.len()
             && !self.methods.contains(&Method::Fingerprint)
             && self
                 .methods

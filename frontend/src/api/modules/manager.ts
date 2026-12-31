@@ -1,7 +1,7 @@
 import request from '../request'
 
 export const styles = [{ id: 'capacity', name: '多号优先', hours: 4 }, { id: 'balanced', name: '平衡', hours: 8 }, { id: 'rest', name: '休息优先', hours: 12 }] as const
-export const labels = { candy: '数字题 · 糖果', ding: '叮咚鸡', recurrence: '递推取余', digits: '排列计数', divisors: '因数个数', union: '集合容斥', fingerprint: '完整数字指纹' }
+export const labels = { candy: '数字题 · 糖果', ding: '叮咚鸡', recurrence: '递推取余', digits: '排列计数', divisors: '因数个数', union: '集合容斥', trace: '程序推演', paths: '格点路径', sudoku: '四宫数独', fingerprint: '完整数字指纹' }
 export const outcomes = { pass: '符合预期', miss: '偏差', unknown: '证据不足', error: '请求失败', running: '检测中', skipped: '跳过' }
 export type Method = keyof typeof labels
 export interface Config {
@@ -27,6 +27,7 @@ export interface Preview extends Summary {
   ranges: Record<string, [number, number][]>
 }
 export interface Overview {
+  questions: { method: Method, version: string, context: string, prompt: string, expected: string }[]
   groups: Record<string, string>
   accounts: Account[]
   availability: Record<string, { scheduled: boolean, blocked: string | null }> | null
