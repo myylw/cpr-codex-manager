@@ -54,7 +54,13 @@ export interface Entry {
 export type Sample = Pick<Entry, 'at' | 'status'>
 export type Days = 1 | 2 | 7 | 14 | 30
 export interface History { at: number, entries: Record<string, Sample[]>, requests: number, tokens: number | null }
+export type LimitEdit = 'keep' | 'clear' | { set: number }
+export interface Bucket { limit: number | null, used: number | null }
+export interface QuotaRow extends Named { stamp: string, groups: string[], short: Bucket | null, week: Bucket | null }
+export interface QuotaDraft { targets: Record<string, string>, short: LimitEdit, week: LimitEdit }
 export const manager = {
+  quotas: () => request<QuotaRow[]>('quotas'),
+  applyQuota: (draft: QuotaDraft) => request<{ applied: string[], unconfirmed: string[] }>('quota-apply', draft),
   overview: () => request<Overview>('overview'),
   preview: (d: Draft) => request<Report>('preview', d),
   save: (d: Draft) => request<{ revision: number }>('save', d),
