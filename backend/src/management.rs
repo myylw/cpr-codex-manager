@@ -115,13 +115,19 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
         ("GET", "overview") => {
             let accounts = host::directory(h).await?;
             let keys = host::keys(h).await?;
+            let groups = match host::group_names(h).await {
+                Ok(groups) => groups,
+                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                // 分组名查询失败仍可用 SDK 的分组 ID 管理排班。
+                Err(_) => BTreeMap::new(),
+            };
             let current_plan = old.clone();
             let current = tokio::task::spawn_blocking(move || current_plan.preview(host::now()))
                 .await
                 .map_err(|_| host::invalid())?;
             let (sync, _) = host::get::<Sync>(h, "sync").await?;
             Ok(
-                json!({"revision":rev,"config":old.config,"accounts":accounts,"keys":keys,"sync":sync.at,"current":current}),
+                json!({"revision":rev,"config":old.config,"accounts":accounts,"groups":groups,"keys":keys,"sync":sync.at,"current":current}),
             )
         }
         ("POST", "preview" | "save") => {

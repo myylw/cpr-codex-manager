@@ -27,6 +27,7 @@ export interface Preview extends Summary {
   ranges: Record<string, [number, number][]>
 }
 export interface Overview {
+  groups: Record<string, string>
   accounts: Account[]
   revision: number | null
   config: Config

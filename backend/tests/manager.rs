@@ -17,6 +17,8 @@ struct Fake {
     requests: Vec<Value>,
     closes: usize,
     deny: bool,
+    read_group: bool,
+    groups_unavailable: bool,
     conflict: bool,
 }
 impl Fake {
@@ -37,6 +39,35 @@ impl Fake {
                 let v = old.unwrap_or_default() + 1;
                 self.state.insert(key, (v, p["value"].clone()));
                 empty(json!({"version":v}))
+            }
+            "host.http.dispatch" => {
+                assert_eq!(
+                    p["uri"],
+                    "/api/admin/account-groups/options?page=1&pageSize=100"
+                );
+                assert_eq!(p["method"], "GET");
+                assert_eq!(p["headers"], json!([]));
+                if self.groups_unavailable {
+                    return Err(PluginFault::new(ErrorCode::Fault, "目录暂时不可用"));
+                }
+                self.read_group = false;
+                empty(
+                    json!({"status":200,"version":"HTTP/1.1","headers":[],"body":{"kind":"handle","handle":"group-body"},"response":null,"session":false}),
+                )
+            }
+            "host.http.body_read" => {
+                if self.read_group {
+                    empty(json!({"eof":true,"trailers":null}))
+                } else {
+                    self.read_group = true;
+                    Ok((
+                        json!({"eof":false,"trailers":null}),
+                        serde_json::to_vec(
+                            &json!({"code":200,"data":{"items":[{"id":"g","name":"测试组"}]}}),
+                        )
+                        .unwrap(),
+                    ))
+                }
             }
             "host.keys.list" => {
                 empty(json!({"keys":[{"id":"k","name":"测试","enabled":true}],"next_cursor":null}))
@@ -281,4 +312,21 @@ async fn binary_registers_and_stops_over_stdio() {
     })
     .await
     .expect("插件握手或关闭超时");
+}
+
+#[tokio::test]
+async fn group_labels_are_optional_and_never_change_membership() {
+    let mut p = Peer::start().await;
+    let mut h = Fake {
+        ids: vec!["a".into()],
+        ..Fake::default()
+    };
+    let (code, before) = h.api(&mut p, "overview", None).await;
+    assert_eq!(code, 200);
+    assert_eq!(before["groups"]["g"], "测试组");
+    h.groups_unavailable = true;
+    let (code, after) = h.api(&mut p, "overview", None).await;
+    assert_eq!(code, 200);
+    assert_eq!(after["groups"], json!({}));
+    assert_eq!(before["accounts"], after["accounts"]);
 }

@@ -256,3 +256,66 @@ pub async fn authorized(
     }
     Ok(allowed)
 }
+
+// 分组名只用于展示。调用固定的宿主相对路由，使用 CPR 的插件身份，不转发用户请求头。
+pub async fn group_names(h: &HostClient) -> Result<BTreeMap<String, String>, PluginFault> {
+    use gateway_plugin_sdk::{
+        call::middleware::http::Version,
+        client::{HttpBody, HttpFrame, HttpRequest},
+    };
+    #[derive(Deserialize)]
+    struct Group {
+        id: String,
+        name: String,
+    }
+    #[derive(Deserialize)]
+    struct Directory {
+        items: Vec<Group>,
+    }
+    #[derive(Deserialize)]
+    struct Envelope {
+        code: u16,
+        data: Directory,
+    }
+    let mut names = BTreeMap::new();
+    for page in 1..=50 {
+        let mut response = h
+            .dispatch_http(HttpRequest {
+                settings: serde_json::Value::Null,
+                method: "GET".into(),
+                uri: format!("/api/admin/account-groups/options?page={page}&pageSize=100"),
+                version: Version::Http11,
+                headers: vec![],
+                timeout_ms: Some(3000),
+                body: HttpBody::empty(),
+            })
+            .await?;
+        if response.status != 200 {
+            response.body.close().await?;
+            return Err(invalid());
+        }
+        let mut bytes = Vec::new();
+        while let Some(frame) = response.body.read().await? {
+            if let HttpFrame::Data(chunk) = frame {
+                if bytes.len() + chunk.len() > 1024 * 1024 {
+                    response.body.close().await?;
+                    return Err(invalid());
+                }
+                bytes.extend(chunk);
+            }
+        }
+        let value: Envelope = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if value.code != 200 {
+            return Err(invalid());
+        }
+        let last = value.data.items.len() < 100;
+        let before = names.len();
+        for item in value.data.items {
+            names.insert(item.id, item.name);
+        }
+        if last || names.len() == before {
+            break;
+        }
+    }
+    Ok(names)
+}

@@ -24,7 +24,23 @@ const simulation = computed(() => !!add.value || !!omit.value)
 const dirty = computed(() => JSON.stringify(config.value) !== JSON.stringify(saved.value?.config))
 const accounts = computed(() => report.value?.accounts ?? saved.value?.accounts ?? [])
 const names = computed(() => Object.fromEntries(accounts.value.map(a => [a.id, a.name || a.id])))
-const groups = computed(() => Array.from(new Set(accounts.value.flatMap(a => a.groups))).sort())
+const groupSizes = computed(() => {
+  const sizes = new Map<string, number>()
+  for (const account of accounts.value) {
+    for (const group of account.groups)
+      sizes.set(group, (sizes.get(group) ?? 0) + Number(account.enabled))
+  }
+  return sizes
+})
+const groups = computed(() => {
+  const scope = config.value?.scope
+  const ids = new Set([...Object.keys(saved.value?.groups ?? {}), ...groupSizes.value.keys()])
+  if (scope?.type === 'groups') {
+    for (const id of scope.ids)
+      ids.add(id)
+  }
+  return [...ids].sort((a, b) => (saved.value?.groups?.[a] ?? a).localeCompare(saved.value?.groups?.[b] ?? b, 'zh-CN'))
+})
 const inactive = computed(() => accounts.value.filter(a => !a.enabled).length)
 const invalid = computed(() => {
   const c = config.value
@@ -198,7 +214,7 @@ onMounted(() => void load())
           </div>
           <div v-if="config.scope.type !== 'all'" class="choices">
             <label v-for="id in config.scope.type === 'groups' ? groups : accounts.map(a => a.id)" :key="id" :for="`cm-member-${id}`">
-              <input :id="`cm-member-${id}`" v-model="config.scope.ids" type="checkbox" :value="id">{{ config.scope.type === 'groups' ? id : names[id] }}
+              <input :id="`cm-member-${id}`" v-model="config.scope.ids" type="checkbox" :value="id"><span v-if="config.scope.type === 'groups'" :title="id">{{ saved.groups?.[id] || id }} <small>· {{ groupSizes.get(id) ?? 0 }} 个可用</small></span><span v-else :title="id">{{ names[id] || id }}</span>
             </label>
             <small v-if="!config.scope.ids.length">未选择成员，空范围不会匹配任何账号。</small>
           </div>
