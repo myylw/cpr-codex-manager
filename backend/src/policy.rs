@@ -48,6 +48,8 @@ pub struct Config {
     pub hours: u8,
     pub minimum: Option<usize>,
     pub automatic: bool,
+    #[serde(default)]
+    pub daily_limit: Option<usize>,
     pub key: String,
     pub model: String,
     pub effort: Option<ReasoningEffort>,
@@ -64,6 +66,7 @@ impl Default for Config {
             hours: 8,
             minimum: None,
             automatic: false,
+            daily_limit: None,
             key: String::new(),
             model: String::new(),
             effort: None,
@@ -78,6 +81,7 @@ impl Config {
             && self.hours <= 16
             && self.minimum.is_none_or(|v| (1..=LIMIT).contains(&v))
             && (1..=168).contains(&self.interval)
+            && self.daily_limit.is_none_or(|n| (1..=36000).contains(&n))
             && self.model.len() <= 256
             && self.key.len() <= 256
             && self.model.trim() == self.model

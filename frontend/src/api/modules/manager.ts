@@ -12,6 +12,7 @@ export interface Config {
   hours: number
   minimum: number | null
   automatic: boolean
+  dailyLimit: number | null
   interval: number
   key: string
   model: string
@@ -27,6 +28,7 @@ export interface Preview extends Summary {
   ranges: Record<string, [number, number][]>
 }
 export interface Overview {
+  budget: { used: number, resetAt: number }
   questions: { method: Method, version: string, context: string, prompt: string, expected: string }[]
   groups: Record<string, string>
   accounts: Account[]

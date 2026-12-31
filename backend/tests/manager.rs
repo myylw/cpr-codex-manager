@@ -570,3 +570,37 @@ async fn key_catalog_and_alias_preflight_are_separate_from_the_requested_model()
     assert_eq!(h.api(&mut p, "inspect", Some(job)).await.0, 200);
     assert_eq!(h.requests[0]["model"], "team");
 }
+
+#[tokio::test]
+async fn budget_refuses_partial_fingerprints_and_survives_restart_and_races() {
+    let mut p = Peer::start().await;
+    let mut h = Fake {
+        ids: vec!["a".into()],
+        ..Fake::default()
+    };
+    let mut d = h.setup(&mut p, false).await;
+    d["revision"] = json!(1);
+    d["config"]["dailyLimit"] = json!(2);
+    assert_eq!(h.api(&mut p, "save", Some(d.clone())).await.0, 200);
+    let job = json!({"revision":2,"method":"fingerprint","id":"a"});
+    assert_eq!(h.api(&mut p, "inspect", Some(job)).await.0, 429);
+    assert!(h.requests.is_empty());
+    assert!(!h.state.contains_key(&ledger_key("a")));
+    let job = json!({"revision":2,"method":"trace","id":"a"});
+    h.conflict = true;
+    assert_eq!(h.api(&mut p, "inspect", Some(job.clone())).await.0, 409);
+    assert_eq!(h.state["inspection-budget"].1["used"], 0);
+    h.conflict = false;
+    assert_eq!(h.api(&mut p, "inspect", Some(job)).await.0, 200);
+    drop(p);
+    let mut p = Peer::start().await;
+    assert_eq!(h.api(&mut p, "overview", None).await.1["budget"]["used"], 1);
+    d["revision"] = json!(2);
+    d["config"]["dailyLimit"] = json!(1);
+    d["config"]["automatic"] = json!(true);
+    assert_eq!(h.api(&mut p, "save", Some(d)).await.0, 200);
+    h.state.remove(&ledger_key("a"));
+    h.tick(&mut p).await;
+    assert_eq!(h.requests.len(), 1);
+    assert!(!h.state.contains_key(&ledger_key("a")));
+}

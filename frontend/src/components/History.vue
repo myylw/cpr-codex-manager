@@ -5,7 +5,7 @@ import { hour, labels, manager, outcomes, time } from '@/api/modules/manager'
 import HelpTip from './HelpTip.vue'
 
 const props = defineProps<{ saved: Overview, names: Record<string, string>, dirty: boolean, authorized: string[] | null }>()
-const emit = defineEmits<{ busy: [value: boolean] }>()
+const emit = defineEmits<{ busy: [value: boolean], changed: [] }>()
 const page = ref(0)
 const ids = computed(() => Object.keys(props.saved.current.ranges))
 const visible = computed(() => ids.value.slice(page.value * 10, page.value * 10 + 10))
@@ -100,6 +100,8 @@ function blocked(id: string, now: number, latest?: Sample) {
     return '未授权'
   if (config.rotation && props.saved.current.ranges[id]?.some(([a, b]) => a <= now && now < b))
     return '休息中'
+  if (config.dailyLimit && props.saved.budget.used + (manual.value === 'fingerprint' ? 3 : 1) > config.dailyLimit)
+    return '预算不足'
   if (latest && latest.at + hour > now)
     return `冷却至 ${time(latest.at + hour)}`
   return ''
@@ -186,6 +188,7 @@ async function run(id: string) {
   finally {
     pending.value = ''
     emit('busy', false)
+    emit('changed')
   }
 }
 </script>

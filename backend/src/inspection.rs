@@ -1,4 +1,5 @@
 //! 账号共享冷却记录。先以宿主版本认领，再执行，进程中断不重放。
+pub mod budget;
 pub mod storage;
 use crate::{
     host,
@@ -178,9 +179,19 @@ pub async fn inspect(
     };
     book.entries.retain(|entry| at - entry.at < RETENTION);
     book.entries.push(e.clone());
-    let claim = host::put(h, &k, &Packed::pack(&book)?, v).await?;
-    let mut outputs = Vec::new();
+    let packed = Packed::pack(&book)?;
     let count = tasks.len();
+    let mut reset = budget::reserve(h, c.daily_limit, count).await?;
+    let claim = match host::put(h, &k, &packed, v).await {
+        Ok(claim) => claim,
+        Err(err) => {
+            if err.code == ErrorCode::Conflict {
+                budget::release_unclaimed(h, reset, count).await;
+            }
+            return Err(err);
+        }
+    };
+    let mut outputs = Vec::new();
     for task in tasks {
         if cancel.is_cancelled()
             || check(h, plan, id, revision).await.ok().as_ref() != Some(&target)
@@ -188,6 +199,16 @@ pub async fn inspect(
             e.status = "skipped".into();
             e.note = "排班、授权或执行状态发生变化".into();
             break;
+        }
+        if host::now() >= reset {
+            match budget::reserve(h, c.daily_limit, count - e.requests).await {
+                Ok(next) => reset = next,
+                Err(_) => {
+                    e.status = "skipped".into();
+                    e.note = "跨日后未能预留新一天的巡检预算".into();
+                    break;
+                }
+            }
         }
         if outputs.is_empty() {
             e.at = host::now()
@@ -242,7 +263,15 @@ pub async fn reconcile(h: &HostClient, cancel: &CallCancellation) -> Result<(), 
     sync.known.extend(old.rows.keys().map(|id| key(id)));
     storage::sweep(h, &mut sync, &accounts).await?;
     let mut due = vec![];
-    if plan.config.automatic && !ids.is_empty() {
+    let slots = if plan.config.automatic && !ids.is_empty() {
+        budget::view(h)
+            .await?
+            .remaining(plan.config.daily_limit)
+            .min(3)
+    } else {
+        0
+    };
+    if slots > 0 {
         // 游标跨维护轮推进，限制单轮私有状态读取和模型并发。
         let ids = plan.ids();
         let rest = plan.resting(sync.at);
@@ -254,17 +283,20 @@ pub async fn reconcile(h: &HostClient, cancel: &CallCancellation) -> Result<(), 
             }
             let (book, version) = host::get::<Packed>(h, &key(id)).await?;
             if version.is_none() || book.due(sync.at, plan.config.interval) {
-                due.push(id.clone())
-            }
-            if due.len() == 3 {
-                break;
+                due.push((book.last, id.clone()))
             }
         }
     }
     host::put(h, "sync", &sync, v).await?;
+    // 每轮在游标覆盖的窗口内优先照顾最久未测的账号。相同时间保持游标顺序。
+    due.sort_by_key(|(last, _)| *last);
+    let mut due = due.into_iter().map(|(_, id)| id).collect::<Vec<_>>();
     if !due.is_empty() {
         let status = host::availability(h, &due).await?;
         due.retain(|id| status.get(id).is_some_and(|s| s.blocked.is_none()));
+        let access = crate::catalog::access(h, &plan.config, &due, false).await?;
+        due.retain(|id| access.allowed.contains(id));
+        due.truncate(slots);
     }
     let work = stream::iter(due.into_iter().enumerate())
         .map(|(i, id)| {
@@ -279,7 +311,10 @@ pub async fn reconcile(h: &HostClient, cancel: &CallCancellation) -> Result<(), 
     let mut failure = None;
     while let Some(result) = work.next().await {
         if let Err(e) = result
-            && !matches!(e.code, ErrorCode::Conflict | ErrorCode::PermissionDenied)
+            && !matches!(
+                e.code,
+                ErrorCode::Conflict | ErrorCode::PermissionDenied | ErrorCode::Rejected
+            )
         {
             failure = Some(e)
         }

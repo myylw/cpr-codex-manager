@@ -23,7 +23,7 @@ const SWEEP: usize = 24;
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Packed {
     first: i64,
-    last: i64,
+    pub(super) last: i64,
     running: bool,
     data: String,
 }

@@ -5,6 +5,7 @@ import { zhHans } from '@codex-proxy/ui/locale'
 import { Activity, Check, Clock3, RefreshCw, Wrench } from '@lucide/vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { duration, hour, manager, seats, styles, time, total } from './api/modules/manager'
+import BudgetMeter from './components/BudgetMeter.vue'
 import HelpTip from './components/HelpTip.vue'
 import History from './components/History.vue'
 import ModelPicker from './components/ModelPicker.vue'
@@ -56,6 +57,8 @@ const invalid = computed(() => {
     return '至少值班人数应为 1 至 500 的整数'
   if (!Number.isInteger(c.interval) || c.interval < 1 || c.interval > 168)
     return '请填写 1 至 168 之间的整数小时'
+  if (c.dailyLimit !== null && (!Number.isInteger(c.dailyLimit) || c.dailyLimit < 1 || c.dailyLimit > 36000))
+    return '每日巡检上限应为 1 至 36000 次'
   if (c.automatic && (!c.key || !c.model || !c.methods.length))
     return '自动巡检需要执行 Key、请求模型和至少一种检测方法'
   if (!Number.isInteger(add.value) || add.value < 0 || add.value > 100)
@@ -298,20 +301,21 @@ onMounted(() => void load())
               <label for="cm-effort">推理强度<select id="cm-effort" v-model="config.effort"><option :value="null">默认</option><option v-for="v in ['low', 'medium', 'high', 'xhigh', 'max']" :key="v">{{ v }}</option></select></label>
               <label for="cm-interval">每 <input id="cm-interval" v-model.number="config.interval" type="number" min="1" max="168"> 小时</label>
             </div>
+            <BudgetMeter v-model="config.dailyLimit" :budget="saved.budget" :estimated="config.automatic && report?.authorized ? Math.round(estimated) : null" />
             <QuestionBank v-model="config.methods" :questions="saved.questions" />
             <div v-if="report && config.key && config.model" class="note">
               <span v-if="report.access?.target && report.access.target !== config.model">全局映射至 {{ report.access.target }} · </span>
               {{ report.authorized ? `Key 已授权 ${report.authorized.length} / ${report.ids.length} 个账号` : '暂时无法核验权限' }}<template v-if="report.access?.target">
                 <span v-if="report.access.restricted.length"> · 模型受限 {{ report.access.restricted.length }}</span>
                 <span v-if="report.ids.length > report.access.allowed.length + report.access.restricted.length"> · 账号无权限 {{ report.ids.length - report.access.allowed.length - report.access.restricted.length }}</span>
-              </template><span v-if="config.automatic && report.authorized"> · 预计每天约 {{ Math.round(estimated) }} 次轻量请求（按值班时长估算）</span>
+              </template>
             </div>
           </section>
         </fieldset>
         <p v-else-if="busy">
           正在读取账号目录…
         </p>
-        <History v-if="saved && tab === 'check'" :saved="saved" :names="names" :dirty="dirty || busy || pending || simulation" :authorized="report?.authorized ?? null" @busy="checking = $event" />
+        <History v-if="saved && tab === 'check'" :saved="saved" :names="names" :dirty="dirty || busy || pending || simulation" :authorized="report?.authorized ?? null" @busy="checking = $event" @changed="load()" />
       </template>
     </main>
   </ZConfigProvider>

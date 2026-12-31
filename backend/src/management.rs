@@ -160,12 +160,13 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
                 .await
                 .map_err(|_| host::invalid())?;
             let (sync, _) = host::get::<Sync>(h, "sync").await?;
+            let budget = inspection::budget::view(h).await?;
             let questions=Method::LIGHT.map(|method|{
                 let (prompt,expected)=crate::model::question(method);
                 json!({"method":method,"version":method.version(),"context":method.instructions(),"prompt":prompt,"expected":expected})
             });
             Ok(
-                json!({"questions":questions,"revision":rev,"config":old.config,"accounts":accounts,"availability":availability,"groups":groups,"keys":keys,"sync":sync.at,"current":current}),
+                json!({"budget":budget,"questions":questions,"revision":rev,"config":old.config,"accounts":accounts,"availability":availability,"groups":groups,"keys":keys,"sync":sync.at,"current":current}),
             )
         }
         ("POST", "preview" | "save") => {
@@ -296,14 +297,18 @@ pub async fn handle(
                 ErrorCode::Conflict if call.request.path == "quota-apply" => {
                     (409, "账号或额度设置已变化，本次未写入，请刷新后重新选择")
                 }
-                ErrorCode::InvalidInput => {
-                    (400, "请检查休息时长、值班人数、巡检间隔、模型和检测方法")
-                }
+                ErrorCode::InvalidInput => (
+                    400,
+                    "请检查休息时长、值班人数、巡检间隔、每日上限、模型和检测方法",
+                ),
                 ErrorCode::Conflict if call.request.path == "inspect" => (
                     409,
                     "宿主限制、休息、冷却或名单变更，暂时不能巡检，请刷新后查看",
                 ),
                 ErrorCode::Conflict => (409, "名单或配置已变化，请刷新并重新预览"),
+                ErrorCode::Rejected if call.request.path == "inspect" => {
+                    (429, "今日巡检预算不足，轻量题需 1 次，完整指纹需 3 次")
+                }
                 ErrorCode::Capacity => (
                     413,
                     "目录或状态超出容量，首版支持最多 500 个 OpenAI OAuth 账号",
