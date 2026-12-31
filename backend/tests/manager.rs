@@ -500,6 +500,54 @@ async fn migration_and_range_queries_preserve_live_history_and_remove_orphans() 
 }
 
 #[tokio::test]
+async fn archived_gaps_keep_their_real_windows_and_expire_without_inspections() {
+    const H: i64 = 3600000;
+    let mut p = Peer::start().await;
+    let mut h = Fake {
+        ids: vec!["a".into()],
+        ..Fake::default()
+    };
+    h.setup(&mut p, false).await;
+    h.tick(&mut p).await;
+    let k = ledger_key("a");
+    let g = format!("g-{k}");
+    let now = chrono::Utc::now().timestamp_millis();
+    let spans = json!([
+        [now - 8 * H, now - 5 * H, "rest"],
+        [now - 5 * H, now - H, "quota"]
+    ]);
+    for span in spans.as_array().unwrap() {
+        h.state.get_mut("sync").unwrap().1["observations"]["pending"][&k] = json!([1, span]);
+        h.tick(&mut p).await;
+    }
+    let q = json!({"ids":["a"],"days":1});
+    let (_, data) = h.api(&mut p, "history", Some(q.clone())).await;
+    assert_eq!(data["gaps"]["a"], spans);
+    assert_eq!(data["requests"], 0);
+    assert!(!h.state.contains_key(&k));
+    for filter in [
+        json!({"ids":["a"],"days":1,"method":"candy"}),
+        json!({"ids":["a"],"days":1,"windows":true}),
+    ] {
+        assert_eq!(
+            h.api(&mut p, "history", Some(filter)).await.1["gaps"],
+            json!({})
+        );
+    }
+    let saved = h.state[&g].clone();
+    h.state.get_mut(&g).unwrap().1 = json!({"spans":[[1000,2000,"quota"]]});
+    h.state.get_mut("sync").unwrap().1["observations"]["oldest"][&k] = json!(2000);
+    assert_eq!(h.api(&mut p, "history", Some(q)).await.1["gaps"], json!({}));
+    h.tick(&mut p).await;
+    assert!(!h.state.contains_key(&g));
+    h.state.insert(g.clone(), saved);
+    h.ids.clear();
+    h.tick(&mut p).await;
+    assert!(!h.state.contains_key(&g));
+    assert!(h.requests.is_empty());
+}
+
+#[tokio::test]
 async fn overview_exposes_only_safe_quota_and_capacity_fields() {
     let mut p = Peer::start().await;
     let mut h = Fake {
@@ -875,9 +923,18 @@ async fn window_activation_checks_host_then_claims_the_normal_slot_once() {
         h.tick(&mut p).await;
         assert!(h.requests.is_empty());
         assert!(!h.state.contains_key("inspection-budget"));
+        let query = json!({"ids":["a"],"days":1});
+        let (_, blocked) = h.api(&mut p, "history", Some(query.clone())).await;
+        assert_eq!(blocked["gaps"]["a"][0][2], "host");
+        assert_eq!(blocked["requests"], 0);
+        assert!(blocked["last"].get("a").is_none());
         h.duty = None;
         h.tick(&mut p).await;
         assert_eq!(h.requests.len(), 1);
+        let (_, measured) = h.api(&mut p, "history", Some(query)).await;
+        assert!(measured["gaps"].get("a").is_none());
+        assert_eq!(measured["entries"]["a"][0]["window"][1], hours);
+        assert!(measured["latest"]["a"][0].is_number());
         let (_, r) = h.api(&mut p, "history", Some(json!(["a"]))).await;
         let e = &r["entries"]["a"][0];
         let serial = (now + 8 * H) / (hours * H);

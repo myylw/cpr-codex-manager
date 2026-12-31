@@ -294,13 +294,25 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
                         None
                     };
                     let mut data = inspection::History::new(now);
+                    // 筛选题型或条件时，空格不代表整轮未执行，不能把未命中筛选当作缺测。
+                    let observations = if !windows && method.is_none() && !same {
+                        Some(host::get::<Sync>(h, "sync").await?.0.observations)
+                    } else {
+                        None
+                    };
+                    let from = now - i64::from(days) * DAY;
                     for id in ids {
                         if old.rows.contains_key(&id) {
                             let mut entries =
-                                inspection::history(h, &id, now - i64::from(days) * DAY, now, now)
-                                    .await?;
+                                inspection::history(h, &id, now - 30 * DAY, now, now).await?;
                             if let Some(e) = entries.last() {
                                 data.last.insert(id.clone(), e.at);
+                            }
+                            if let Some(obs) = &observations {
+                                let gaps = obs.history(h, &id, from, now, rev, &entries).await?;
+                                if !gaps.is_empty() {
+                                    data.gaps.insert(id.clone(), gaps);
+                                }
                             }
                             inspection::filter(
                                 &mut entries,
@@ -308,6 +320,13 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
                                 &old.config,
                                 target.as_deref(),
                             );
+                            if let Some(e) = entries.iter().rev().find(|e| {
+                                matches!(e.status.as_str(), "pass" | "miss")
+                                    && (!windows || e.window.is_some())
+                            }) {
+                                data.latest.insert(id.clone(), (e.at, e.status.clone()));
+                            }
+                            entries.retain(|e| e.at > from);
                             data.add(id, entries, windows);
                         }
                     }

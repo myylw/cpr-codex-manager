@@ -2,6 +2,7 @@
 pub mod budget;
 pub mod comparison;
 pub mod forecast;
+pub mod gaps;
 pub mod storage;
 pub mod windows;
 use crate::{
@@ -10,6 +11,7 @@ use crate::{
     policy::{Plan, Scope},
 };
 use futures_util::{StreamExt, stream};
+use gaps::Cause;
 use gateway_plugin_sdk::client::CallCancellation;
 use gateway_plugin_sdk::{ErrorCode, PluginFault, client::HostClient};
 use serde::{Deserialize, Serialize};
@@ -24,7 +26,7 @@ pub struct Entry {
     method: Method,
     manual: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    window: Option<(i64, u8)>,
+    pub window: Option<(i64, u8)>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     replacement: bool,
     model: String,
@@ -34,7 +36,7 @@ pub struct Entry {
     mapped_model: Option<String>,
     effort: Option<ReasoningEffort>,
     version: String,
-    status: String,
+    pub status: String,
     note: String,
     elapsed: i64,
     usage: Usage,
@@ -53,6 +55,8 @@ pub struct Sync {
     known: std::collections::BTreeSet<String>,
     #[serde(default)]
     sweep: usize,
+    #[serde(default)]
+    pub observations: gaps::Observations,
 }
 fn key(id: &str) -> String {
     format!("a-{:x}", Sha256::digest(id.as_bytes()))
@@ -83,6 +87,8 @@ pub async fn history(
 #[derive(Default, Serialize)]
 pub struct History {
     pub entries: std::collections::BTreeMap<String, Vec<Sample>>,
+    pub gaps: std::collections::BTreeMap<String, Vec<gaps::Gap>>,
+    pub latest: std::collections::BTreeMap<String, (i64, String)>,
     pub at: i64,
     pub last: std::collections::BTreeMap<String, i64>,
     requests: usize,
@@ -138,7 +144,8 @@ impl History {
                 let group = *self.groups.entry(signature).or_insert(n);
                 Some((start, hours, group, e.replacement))
             } else {
-                None
+                e.window
+                    .map(|(start, hours)| (start, hours, 0, e.replacement))
             };
             self.requests += e.requests;
             for n in [e.usage.input_tokens, e.usage.output_tokens]
@@ -358,7 +365,7 @@ pub async fn reconcile(h: &HostClient, cancel: &CallCancellation) -> Result<(), 
     let (mut sync, v) = host::get::<Sync>(h, "sync").await?;
     sync.at = host::now();
     sync.known.extend(old.rows.keys().map(|id| key(id)));
-    storage::sweep(h, &mut sync, &accounts).await?;
+    storage::sweep(h, &mut sync, &accounts, revision).await?;
     let mut due = vec![];
     let slots = if plan.config.automatic && !ids.is_empty() {
         budget::view(h)
@@ -369,7 +376,7 @@ pub async fn reconcile(h: &HostClient, cancel: &CallCancellation) -> Result<(), 
         0
     };
     let cycle = Current::new(&plan, sync.at);
-    if slots > 0 {
+    if slots > 0 || cycle.is_some() {
         // 游标跨维护轮推进，限制单轮私有状态读取和模型并发。
         let ids = plan.ids();
         let rest = plan.resting(sync.at);
@@ -377,30 +384,70 @@ pub async fn reconcile(h: &HostClient, cancel: &CallCancellation) -> Result<(), 
             let id = &ids[sync.cursor % ids.len()];
             sync.cursor = (sync.cursor + 1) % ids.len();
             if plan.config.rotation && rest.contains_key(id.as_str()) {
+                if let Some(active) = &cycle
+                    && active
+                        .calendar
+                        .breaks(id)
+                        .contains(&[active.window.start, active.window.end])
+                {
+                    sync.observations
+                        .observe(cycle.as_ref(), revision, id, Cause::Rest);
+                }
                 continue;
             }
             let (book, version) = host::get::<Packed>(h, &key(id)).await?;
             let ready = if let Some(active) = &cycle {
-                active.due(&plan, id, sync.at, book.timing()?)
+                let timing = book.timing()?;
+                if timing.automatic < active.window.start && timing.ready >= active.window.end {
+                    sync.observations
+                        .observe(cycle.as_ref(), revision, id, Cause::Cooldown);
+                }
+                active.due(&plan, id, sync.at, timing)
             } else {
                 version.is_none() || book.due(sync.at, plan.config.interval)
             };
-            if ready {
+            if ready && slots == 0 {
+                sync.observations
+                    .observe(cycle.as_ref(), revision, id, Cause::Budget);
+            } else if ready {
                 due.push((book.last, id.clone()))
             }
         }
     }
-    host::put(h, "sync", &sync, v).await?;
     // 每轮在游标覆盖的窗口内优先照顾最久未测的账号。相同时间保持游标顺序。
     due.sort_by_key(|(last, _)| *last);
     let mut due = due.into_iter().map(|(_, id)| id).collect::<Vec<_>>();
     if !due.is_empty() {
         let status = host::availability(h, &due).await?;
-        due.retain(|id| status.get(id).is_some_and(|s| s.blocked.is_none()));
-        let access = crate::catalog::access(h, &plan.config, &due, false).await?;
-        due.retain(|id| access.allowed.contains(id));
+        due.retain(|id| {
+            let Some(s) = status.get(id) else {
+                return false;
+            };
+            if let Some(reason) = s.blocked {
+                sync.observations
+                    .observe(cycle.as_ref(), revision, id, Cause::blocked(reason));
+                return false;
+            }
+            true
+        });
+        if !due.is_empty() {
+            let access = crate::catalog::access(h, &plan.config, &due, false).await?;
+            due.retain(|id| {
+                let allowed = access.allowed.contains(id);
+                if !allowed {
+                    sync.observations
+                        .observe(cycle.as_ref(), revision, id, Cause::Access);
+                }
+                allowed
+            });
+        }
+        for id in &due {
+            sync.observations
+                .observe(cycle.as_ref(), revision, id, Cause::Missed);
+        }
         due.truncate(slots);
     }
+    host::put(h, "sync", &sync, v).await?;
     let batch = comparison::claim(h, &plan, revision, &accounts, &mut due).await?;
     let work = stream::iter(due.into_iter().enumerate())
         .map(|(i, id)| {

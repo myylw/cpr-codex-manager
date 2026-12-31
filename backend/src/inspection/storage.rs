@@ -88,7 +88,7 @@ pub(super) async fn read(h: &HostClient, k: &str) -> Result<(Ledger, Option<u64>
     Ok((book, v))
 }
 
-async fn remove(h: &HostClient, k: &str, version: u64) -> Result<(), PluginFault> {
+pub(super) async fn remove(h: &HostClient, k: &str, version: u64) -> Result<(), PluginFault> {
     let (r, _): (StateDeleteResult, _) = host::metadata(
         h,
         STATE_DELETE,
@@ -167,9 +167,11 @@ pub(super) async fn sweep(
     h: &HostClient,
     sync: &mut Sync,
     accounts: &[host::Account],
+    revision: Option<u64>,
 ) -> Result<(), PluginFault> {
     let live: BTreeSet<_> = accounts.iter().map(|a| key(&a.id)).collect();
     for k in sync.known.difference(&live) {
+        sync.observations.forget(h, k).await?;
         let (_, v) = host::get::<serde_json::Value>(h, k).await?;
         if let Some(v) = v {
             remove(h, k, v).await?;
@@ -187,6 +189,9 @@ pub(super) async fn sweep(
     {
         sync.sweep = (sync.sweep + 1) % sync.known.len();
         let (record, version) = host::get::<Packed>(h, k).await?;
+        sync.observations
+            .sweep(h, k, sync.at, revision, record.timing()?.automatic)
+            .await?;
         let Some(v) = version else { continue };
         if record.first > cutoff || (record.running && sync.at - record.last <= 120_000) {
             continue;
