@@ -265,7 +265,11 @@ mod tests {
         );
         let mut history = History::new(at);
         for i in 0..10 {
-            history.add(format!("account-{i}"), packed.unpack().unwrap().entries);
+            history.add(
+                format!("account-{i}"),
+                packed.unpack().unwrap().entries,
+                true,
+            );
         }
         assert!(serde_json::to_vec(&history).unwrap().len() < 1024 * 1024);
     }

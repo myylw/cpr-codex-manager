@@ -87,9 +87,14 @@ pub struct History {
     pub last: std::collections::BTreeMap<String, i64>,
     requests: usize,
     tokens: Option<u64>,
+    // 响应中只写当前页的短编号，不把执行条件重复传输数千次。
+    #[serde(skip)]
+    groups: std::collections::BTreeMap<String, usize>,
 }
 #[derive(Serialize)]
 pub struct Sample {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<(i64, u8, usize, bool)>,
     at: i64,
     status: String,
     method: Method,
@@ -119,9 +124,22 @@ impl History {
             ..Default::default()
         }
     }
-    pub fn add(&mut self, id: String, items: Vec<Entry>) {
+    pub fn add(&mut self, id: String, items: Vec<Entry>, windows: bool) {
         let mut samples = Vec::with_capacity(items.len());
         for e in items {
+            let window = if windows {
+                let Some((start, hours)) = e.window else {
+                    continue;
+                };
+                let signature =
+                    serde_json::json!([e.key_id, e.model, e.mapped_model, e.effort, e.version])
+                        .to_string();
+                let n = self.groups.len();
+                let group = *self.groups.entry(signature).or_insert(n);
+                Some((start, hours, group, e.replacement))
+            } else {
+                None
+            };
             self.requests += e.requests;
             for n in [e.usage.input_tokens, e.usage.output_tokens]
                 .into_iter()
@@ -130,6 +148,7 @@ impl History {
                 self.tokens = Some(self.tokens.unwrap_or_default().saturating_add(n));
             }
             samples.push(Sample {
+                window,
                 at: e.at,
                 status: e.status,
                 method: e.method,

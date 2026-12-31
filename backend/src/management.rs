@@ -91,6 +91,8 @@ enum HistoryQuery {
         method: Option<Method>,
         #[serde(default)]
         same: bool,
+        #[serde(default)]
+        windows: bool,
     },
     Detail {
         id: String,
@@ -276,9 +278,10 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
                     days,
                     method,
                     same,
+                    windows,
                 } if ids.len() <= 10 && matches!(days, 1 | 2 | 7 | 14 | 30) => {
                     let target = if same {
-                        if method.is_none() {
+                        if !windows && method.is_none() {
                             return Err(bad());
                         }
                         Some(
@@ -305,7 +308,7 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
                                 &old.config,
                                 target.as_deref(),
                             );
-                            data.add(id, entries);
+                            data.add(id, entries, windows);
                         }
                     }
                     Ok(json!(data))

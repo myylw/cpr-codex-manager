@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import type { Days, Entry, History, Method, Overview, Sample } from '@/api/modules/manager'
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { hour, labels, manager, outcomes, time } from '@/api/modules/manager'
 import HelpTip from './HelpTip.vue'
+import { historyColumns, moment, topic, useWindowColumns, windowRange } from './useWindowColumns'
 
 const props = defineProps<{ saved: Overview, names: Record<string, string>, dirty: boolean, authorized: string[] | null, restricted: string[] }>()
 const emit = defineEmits<{ busy: [value: boolean], changed: [] }>()
@@ -17,7 +18,21 @@ const data = ref<History>()
 const method = ref<Method | null>(null)
 const same = ref(false)
 const issues = ref(false)
-const recent = ref(false)
+const view = ref<'timeline' | 'recent' | 'windows'>('timeline')
+const recent = computed(() => view.value === 'recent')
+const windows = computed(() => view.value === 'windows')
+const columnPage = ref(0)
+const width = useWindowColumns()
+const groups = computed(() => windows.value ? historyColumns(data.value?.entries ?? {}) : [])
+const maxPage = computed(() => Math.max(0, Math.ceil(groups.value.length / width.value) - 1))
+const columns = computed(() => {
+  const end = groups.value.length - columnPage.value * width.value
+  return groups.value.slice(Math.max(0, end - width.value), end)
+})
+const columnGrid = computed(() => ({ gridTemplateColumns: `repeat(${columns.value.length}, minmax(0, 1fr))` }))
+const symbols = { pass: '✓', miss: '×', unknown: '?', error: '!', running: '…', skipped: '–' }
+watch(maxPage, p => columnPage.value = Math.min(p, columnPage.value))
+watch(width, () => columnPage.value = 0)
 const abnormal = (e: Sample) => ['miss', 'unknown', 'error'].includes(e.status)
 function summarize(entries: Sample[]) {
   const passed = entries.filter(e => e.status === 'pass').length
@@ -86,7 +101,7 @@ async function show(id: string, cell: Cell, at?: number) {
     const entries = await manager.details(id, cell.start, cell.end)
     if (n !== detailSeq)
       return
-    details.value = entries.filter(entry => recent.value ? entry.at === selected.value?.at : cell.samples.some(sample => entry.at === sample.at))
+    details.value = entries.filter(entry => (recent.value || windows.value) ? entry.at === selected.value?.at : cell.samples.some(sample => entry.at === sample.at))
     if (!detail.value)
       close()
   }
@@ -143,7 +158,8 @@ const rows = computed(() => visible.value.map((id) => {
         c.peak = e
     }
   }
-  return { id, cells, entries, stats: summarize(entries), reason: blocked(id, now, data.value?.last[id]) }
+  const results = columns.value.map(col => ({ col, result: col.results.get(id) }))
+  return { id, cells, entries, results, stats: summarize(entries), reason: blocked(id, now, data.value?.last[id]) }
 }))
 const displayed = computed(() => issues.value ? rows.value.filter(row => row.entries.some(abnormal)) : rows.value)
 function sampleCell(cells: Cell[], sample: Sample) {
@@ -157,7 +173,7 @@ onUnmounted(() => {
 async function refresh() {
   const n = ++seq
   try {
-    const r = await manager.history(visible.value, days.value, method.value, same.value)
+    const r = await manager.history(visible.value, days.value, method.value, same.value, windows.value)
     if (n !== seq)
       return
     data.value = r
@@ -176,7 +192,7 @@ async function refresh() {
       error.value = String(e)
   }
 }
-watch([recent, issues], () => {
+watch([view, issues, columnPage], () => {
   close()
   confirm.value = ''
 })
@@ -184,13 +200,18 @@ watch(method, (m) => {
   if (!m)
     same.value = false
 })
-watch([visible, days, method, same], ([next, d, m, eq], [prev, oldDays, oldMethod, oldSame]) => {
-  if (prev && oldDays === d && m === oldMethod && eq === oldSame && JSON.stringify(next) === JSON.stringify(prev)) {
+watch(windows, (v) => {
+  if (!v && !method.value)
+    same.value = false
+})
+watch([visible, days, method, same, windows], ([next, d, m, eq, byWindow], [prev, oldDays, oldMethod, oldSame, oldWindow]) => {
+  if (prev && oldDays === d && m === oldMethod && eq === oldSame && oldWindow === byWindow && JSON.stringify(next) === JSON.stringify(prev)) {
     void refresh()
     return
   }
   if (page.value > 0 && !next.length)
     page.value = 0
+  columnPage.value = 0
   data.value = undefined
   close()
   confirm.value = ''
@@ -212,7 +233,12 @@ async function run(id: string) {
       same.value = false
       method.value = null
     }
+    if (windows.value) {
+      view.value = 'recent'
+      await nextTick()
+    }
     issues.value = false
+    await nextTick()
     details.value = [entry]
     selected.value = { id, at: entry.at }
     await refresh()
@@ -233,7 +259,7 @@ async function run(id: string) {
     <div class="line">
       <h2>
         巡检记录<HelpTip label="巡检记录">
-          按已保存的账号范围显示，向前滚动统计，最多保留 30 天。同一格内优先显示请求失败、偏差或证据不足，点击查看每次结果。指纹只反映与参考样本的相似程度，单次结果不能证明模型身份。
+          按已保存的账号范围显示，向前滚动统计，最多保留 30 天。按窗口查看时，只展示本页有自动记录的窗口，按实际题目、执行条件和横评分列。手动检测、本轮加测和旧版记录可在时间轴查看。同一格内优先显示请求失败、偏差或证据不足，点击查看每次结果。指纹只反映与参考样本的相似程度，单次结果不能证明模型身份。
         </HelpTip>
       </h2>
       <div class="actions">
@@ -256,18 +282,21 @@ async function run(id: string) {
             </select>
           </label>
           <div class="actions">
-            <label for="cm-same"><input id="cm-same" v-model="same" type="checkbox" :disabled="!method || !saved.config.key || !saved.config.model || !!pending">仅同条件</label>
+            <label for="cm-same"><input id="cm-same" v-model="same" type="checkbox" :disabled="(!method && !windows) || !saved.config.key || !saved.config.model || !!pending">仅同条件</label>
             <HelpTip label="仅同条件">
-              先选一道题，再按已保存的 Key、请求模型、全局映射、推理强度和题目版本筛选。老记录缺少条件时不计入。筛选不影响实际冷却。
+              按窗口可直接勾选，其他视图需先选题。按已保存的 Key、请求模型、全局映射、推理强度和题目版本筛选。老记录缺少条件时不计入。筛选不影响实际冷却。
             </HelpTip>
           </div>
           <label for="cm-issues"><input id="cm-issues" v-model="issues" type="checkbox">本页仅异常账号</label>
         </div>
         <div class="range" role="group" aria-label="查看方式">
-          <button :aria-pressed="!recent" :class="{ chosen: !recent }" @click="recent = false">
+          <button :aria-pressed="view === 'timeline'" :class="{ chosen: view === 'timeline' }" :disabled="!!pending" @click="view = 'timeline'">
             时间轴
           </button>
-          <button :aria-pressed="recent" :class="{ chosen: recent }" @click="recent = true">
+          <button :aria-pressed="windows" :class="{ chosen: windows }" :disabled="!!pending" @click="view = 'windows'">
+            按窗口
+          </button>
+          <button :aria-pressed="recent" :class="{ chosen: recent }" :disabled="!!pending" @click="view = 'recent'">
             近 5 次
           </button>
         </div>
@@ -280,7 +309,10 @@ async function run(id: string) {
       </div>
       <div class="line">
         <p v-if="data" class="muted">
-          <template v-if="!recent">
+          <template v-if="windows">
+            {{ groups.length }} 列同题记录 ·
+          </template>
+          <template v-else-if="!recent">
             每格 {{ step }} 小时 ·
           </template>本页 {{ data.requests.toLocaleString() }} 次请求 · Token 用量 {{ data.tokens?.toLocaleString() ?? '暂无数据' }}
         </p>
@@ -289,11 +321,29 @@ async function run(id: string) {
       <div class="legend">
         <span v-for="(label, key) in outcomes" :key="key"><i :class="key" />{{ label }}</span><span><i class="empty" />无记录</span>
       </div>
-      <div v-if="data" class="timeline">
+      <div v-if="windows && maxPage" class="pager">
+        <button :disabled="columnPage >= maxPage" @click="columnPage++">
+          更早
+        </button>
+        <small>第 {{ groups.length - columnPage * width - columns.length + 1 }}–{{ groups.length - columnPage * width }} 列 / 共 {{ groups.length }} 列</small>
+        <button :disabled="!columnPage" @click="columnPage--">
+          较新
+        </button>
+      </div>
+      <p v-if="data && windows && !groups.length" class="muted">
+        本页在所选范围内没有按窗口执行的自动巡检。手动检测、本轮加测和旧版记录可在时间轴查看。
+      </p>
+      <div v-else-if="data" class="timeline">
         <div class="track ticks">
           <span>账号</span>
           <div v-if="recent" class="line">
             <span>近 5 次 · 由旧到新</span><span>所选时间内符合率 / 平均耗时</span>
+          </div>
+          <div v-else-if="windows" class="window-cells" :style="columnGrid">
+            <div v-for="col in columns" :key="col.key" class="window-header">
+              <b>{{ col.replacement ? '横评 · ' : '' }}{{ topic(col.method) }}{{ col.split ? ` · 条件 ${col.group + 1}` : '' }}</b>
+              <small>{{ windowRange(col) }}</small>
+            </div>
           </div>
           <div v-else class="scale">
             <span v-for="i in [24, 18, 12, 6, 0]" :key="i">{{ tick(data.at - i * days * hour) }}</span>
@@ -309,10 +359,18 @@ async function run(id: string) {
               <div class="recent">
                 <span v-if="!row.entries.length" class="muted">无记录</span>
                 <button v-for="e in row.entries.slice(-5)" :key="e.at" class="cell" :class="e.status" :aria-pressed="selected?.id === row.id && selected.at === e.at" :aria-label="`${names[row.id]} ${timestamp(e.at)} ${labels[e.method]} ${outcomes[e.status]}`" :title="`${timestamp(e.at)} · ${labels[e.method]} · ${outcomes[e.status]}`" @click="show(row.id, sampleCell(row.cells, e), e.at)">
-                  {{ { pass: '✓', miss: '×', unknown: '?', error: '!', running: '…', skipped: '–' }[e.status] }}
+                  {{ symbols[e.status] }}
                 </button>
               </div>
               <span>{{ row.stats.rate }} ({{ row.stats.passed }}/{{ row.stats.judged }}) · {{ row.stats.elapsed }}</span>
+            </div>
+            <div v-else-if="windows" class="window-cells" :style="columnGrid">
+              <template v-for="{ col, result } in row.results" :key="col.key">
+                <button v-if="result" class="window-result" :class="result.status" :aria-pressed="selected?.id === row.id && selected.at === result.at" :aria-label="`${names[row.id] || row.id} ${timestamp(result.at)} ${labels[result.method]} ${outcomes[result.status]}`" :title="`${timestamp(result.at)} · ${outcomes[result.status]}`" @click="show(row.id, sampleCell(row.cells, result), result.at)">
+                  <b>{{ symbols[result.status] }}</b> {{ moment(result.at, col.start) }}
+                </button>
+                <span v-else class="gap" aria-label="无记录">—</span>
+              </template>
             </div>
             <div v-else class="cells" :style="{ gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))` }">
               <button v-for="(cell, i) in row.cells" :key="i" class="cell" :disabled="!cell.peak" :class="cell.peak?.status || 'empty'" :title="describe(cell)" :aria-label="`${names[row.id] || row.id} ${describe(cell)}`" :aria-pressed="isOpen(row.id, cell)" @click="show(row.id, cell)">
@@ -349,7 +407,7 @@ async function run(id: string) {
               </div>
             </div>
             <p>{{ detail.note }}</p>
-            <small>{{ saved.keys.find(k => k.id === detail?.keyId)?.name || (detail.keyId ? '原 Key 已移除' : '未记录 Key') }} · {{ detail.model }}<template v-if="detail.mappedModel && detail.mappedModel !== detail.model"> → {{ detail.mappedModel }}</template> / {{ detail.effort || '默认' }} · {{ detail.manual ? '手动' : '自动' }} · {{ detail.elapsed }} ms · 输入 {{ detail.usage.input_tokens ?? '—' }} / 输出 {{ detail.usage.output_tokens ?? '—' }} · {{ detail.version }}</small>
+            <small>{{ saved.keys.find(k => k.id === detail?.keyId)?.name || (detail.keyId ? '原 Key 已移除' : '未记录 Key') }} · {{ detail.model }}<template v-if="detail.mappedModel && detail.mappedModel !== detail.model"> → {{ detail.mappedModel }}</template> / {{ detail.effort || '默认' }} · {{ detail.replacement ? '下轮同题' : detail.manual ? '手动' : '自动' }}<template v-if="detail.window"> · {{ detail.window[1] }} 小时窗口</template> · {{ detail.elapsed }} ms · 输入 {{ detail.usage.input_tokens ?? '—' }} / 输出 {{ detail.usage.output_tokens ?? '—' }} · {{ detail.version }}</small>
           </div>
         </template>
       </div>
@@ -374,6 +432,53 @@ async function run(id: string) {
 </template>
 
 <style scoped>
+.window-cells {
+  display: grid;
+  align-items: stretch;
+  text-align: center;
+  gap: 6px;
+}
+.window-header {
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.window-header small {
+  display: block;
+  font-size: 12px;
+}
+.window-result,
+.gap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 2px;
+  font-size: 13px;
+  border: 0;
+  border-radius: 6px;
+  min-height: 30px;
+  background: color-mix(in srgb, var(--cell, var(--edge)) 14%, var(--panel));
+}
+.window-result b {
+  font-size: 14px;
+  font-weight: 700;
+  color: color-mix(in srgb, var(--cell) 76%, var(--fg));
+}
+.window-result[aria-pressed='true'] {
+  outline: 2px solid var(--cell);
+}
+.gap {
+  color: var(--muted);
+}
+@media (max-width: 720px) {
+  .window-cells {
+    gap: 3px;
+  }
+  .window-result {
+    font-size: 12px;
+    gap: 2px;
+  }
+}
 .metrics div > small {
   display: inline-flex;
   gap: 2px;

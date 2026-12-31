@@ -62,6 +62,8 @@ export interface Entry {
   at: number
   method: Method
   manual: boolean
+  window?: [number, number]
+  replacement?: boolean
   keyId?: string
   mappedModel?: string
   model: string
@@ -73,7 +75,8 @@ export interface Entry {
   requests: number
   usage: { input_tokens: number | null, output_tokens: number | null }
 }
-export type Sample = Pick<Entry, 'at' | 'status' | 'elapsed' | 'method'>
+// 窗口起点、小时数、本页执行条件编号、是否被「下轮同题」替换。
+export type Sample = Pick<Entry, 'at' | 'status' | 'elapsed' | 'method'> & { window?: [number, number, number, boolean] }
 export type Days = 1 | 2 | 7 | 14 | 30
 export interface History { at: number, last: Record<string, number>, entries: Record<string, Sample[]>, requests: number, tokens: number | null }
 export type LimitEdit = 'keep' | 'clear' | { set: number }
@@ -107,7 +110,7 @@ export const manager = {
   overview: () => request<Overview>('overview'),
   preview: (d: Draft) => request<Report>('preview', d),
   save: (d: Draft) => request<{ revision: number }>('save', d),
-  history: (ids: string[], days: Days, method: Method | null, same: boolean) => request<History>('history', { ids, days, method, same }),
+  history: (ids: string[], days: Days, method: Method | null, same: boolean, windows: boolean) => request<History>('history', { ids, days, method, same, windows }),
   details: (id: string, start: number, end: number) => request<Entry[]>('history', { id, start, end }),
   inspect: (revision: number, id: string, method: Method) => request<Entry>('inspect', { revision, id, method }),
 }

@@ -629,6 +629,16 @@ async fn comparable_history_preserves_unfiltered_cooldown_and_excludes_different
     let q = json!({"ids":["a"],"days":1,"same":true,"method":"sudoku"});
     let (_, r) = h.api(&mut p, "history", Some(q.clone())).await;
     assert_eq!(r["entries"]["a"][0]["method"], "sudoku");
+    let (_, windows) = h
+        .api(
+            &mut p,
+            "history",
+            Some(json!({"ids":["a"],"days":1,"windows":true})),
+        )
+        .await;
+    assert_eq!(windows["entries"]["a"], json!([]));
+    assert_eq!(windows["last"]["a"], e["at"]);
+    assert_eq!(windows["requests"], 0);
     draft["revision"] = json!(1);
     draft["config"]["effort"] = json!("high");
     assert_eq!(h.api(&mut p, "save", Some(draft)).await.0, 200);
@@ -859,6 +869,19 @@ async fn window_activation_checks_host_then_claims_the_normal_slot_once() {
         assert_eq!(e["window"], json!([serial * hours * H - 8 * H, hours]));
         assert_eq!(e["replacement"].as_bool().unwrap_or(false), replace);
         assert_eq!(e["manual"], false);
+        let (code, groups) = h
+            .api(
+                &mut p,
+                "history",
+                Some(json!({"ids":["a"],"days":1,"windows":true,"same":true})),
+            )
+            .await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            groups["entries"]["a"][0]["window"],
+            json!([serial * hours * H - 8 * H, hours, 0, replace])
+        );
+        assert_eq!(groups["requests"], 1);
         drop(p);
         let mut p = Peer::start().await;
         h.tick(&mut p).await;
