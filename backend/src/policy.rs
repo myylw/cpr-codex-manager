@@ -5,7 +5,10 @@ use gateway_plugin_sdk::call::policy::{
     AccountScheduleRole as Role,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
+};
 pub const HOUR: i64 = 3_600_000;
 pub const DAY: i64 = 24 * HOUR;
 pub const LIMIT: usize = 500;
@@ -38,6 +41,16 @@ impl Scope {
         }
     }
 }
+// 缺失字段只可能来自旧配置。保留原有的滚动间隔和独立游标。
+#[derive(Clone, Copy, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InspectionMode {
+    Global,
+    Individual,
+    #[default]
+    Interval,
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
@@ -48,6 +61,8 @@ pub struct Config {
     pub hours: u8,
     pub minimum: Option<usize>,
     pub automatic: bool,
+    #[serde(default)]
+    pub inspection_mode: InspectionMode,
     #[serde(default)]
     pub daily_limit: Option<usize>,
     pub key: String,
@@ -70,7 +85,8 @@ impl Default for Config {
             key: String::new(),
             model: String::new(),
             effort: None,
-            interval: 1,
+            interval: 4,
+            inspection_mode: InspectionMode::Global,
             methods: vec![Method::Candy, Method::Ding],
         }
     }
@@ -121,6 +137,8 @@ pub struct Plan {
 pub struct Slot {
     first: i64,
     carry: Option<(i64, i64)>,
+    #[serde(default)]
+    pub since: i64,
 }
 
 impl Slot {
@@ -154,8 +172,17 @@ impl Plan {
                 rows: BTreeMap::new(),
             };
         }
+        let restart = config.automatic
+            && (!self.config.automatic
+                || self.config.interval != config.interval
+                || self.config.inspection_mode != config.inspection_mode);
         if self.rows.keys().eq(ids.iter()) {
             let mut rows = self.rows.clone();
+            if restart {
+                for s in rows.values_mut() {
+                    s.since = at;
+                }
+            }
             if config.hours != self.config.hours || config.minimum != self.config.minimum {
                 let duration = config.limits(ids.len()).1;
                 for slot in rows.values_mut() {
@@ -212,7 +239,19 @@ impl Plan {
                 } else {
                     self.rows.get(id).and_then(|s| s.window(at, old_duration))
                 };
-                (id.clone(), Slot { first, carry })
+                let since = self
+                    .rows
+                    .get(id)
+                    .filter(|_| !restart)
+                    .map_or(at, |s| s.since);
+                (
+                    id.clone(),
+                    Slot {
+                        first,
+                        carry,
+                        since,
+                    },
+                )
             })
             .collect();
         Self { config, rows }
@@ -269,36 +308,66 @@ impl Plan {
             }
         }
     }
-    pub fn preview(&self, at: i64) -> Preview {
-        let end = at + DAY;
+    // 以休息开始时间和账号 ID 为序，和 resting 一样让先开始休息的账号优先。
+    // 一次展开跨天的区间，避免逐分钟扫描。换名单留下的 carry 也参与最低值班约束。
+    pub fn breaks(&self, start: i64, end: i64) -> BTreeMap<String, Vec<[i64; 2]>> {
         let n = self.rows.len();
-        let (minimum, duration) = self.config.limits(n);
-        let mut events = BTreeSet::from([at, end]);
-        for s in self.rows.values() {
-            let next = s.next(at);
-            events.extend([next, next + duration]);
-            if let Some((_, until)) = s.window(at, duration) {
-                events.insert(until);
+        let (k, d) = self.config.limits(n);
+        let mut out: BTreeMap<_, Vec<[i64; 2]>> =
+            self.rows.keys().map(|id| (id.clone(), vec![])).collect();
+        if d == 0 || start >= end {
+            return out;
+        }
+        let mut spans = Vec::new();
+        for (id, s) in &self.rows {
+            if let Some((a, b)) = s.carry
+                && a < end
+                && b.min(s.first) > start
+            {
+                spans.push((a, id, b.min(s.first)));
+            }
+            let mut a = s.first.max(s.last(start));
+            while a < end {
+                if a + d > start {
+                    spans.push((a, id, a + d));
+                }
+                a += DAY;
             }
         }
-        let mut ranges: BTreeMap<_, Vec<[i64; 2]>> =
-            self.rows.keys().map(|k| (k.clone(), vec![])).collect();
-        let (mut low, mut high) = (n, 0);
-        let times: Vec<_> = events.into_iter().filter(|&v| v <= end).collect();
-        for pair in times.windows(2) {
-            let rest = self.resting(pair[0]);
-            low = low.min(n - rest.len());
-            high = high.max(n - rest.len());
-            for id in rest.keys() {
-                let list = ranges.get_mut(*id).unwrap();
-                if let Some(prev) = list.last_mut()
-                    && prev[1] == pair[0]
-                {
-                    prev[1] = pair[1]
-                } else {
-                    list.push([pair[0], pair[1]])
-                }
+        spans.sort_unstable();
+        let mut free = BinaryHeap::from(vec![Reverse(start); n - k]);
+        for (a, id, b) in spans {
+            let from = a.max(free.peek().unwrap().0);
+            if from >= b {
+                continue;
             }
+            *free.peek_mut().unwrap() = Reverse(b);
+            let list = out.get_mut(id).unwrap();
+            let until = b.min(end);
+            if let Some(prev) = list.last_mut()
+                && prev[1] == from
+            {
+                prev[1] = until;
+            } else {
+                list.push([from, until]);
+            }
+        }
+        out
+    }
+    pub fn preview(&self, at: i64) -> Preview {
+        let n = self.rows.len();
+        let (minimum, duration) = self.config.limits(n);
+        let ranges = self.breaks(at, at + DAY);
+        let mut changes = BTreeMap::from([(at, 0i64)]);
+        for &[a, b] in ranges.values().flatten() {
+            *changes.entry(a).or_default() -= 1;
+            *changes.entry(b).or_default() += 1;
+        }
+        let (mut low, mut high, mut active) = (n, 0, n as i64);
+        for (_, delta) in changes.range(..at + DAY) {
+            active += delta;
+            low = low.min(active as usize);
+            high = high.max(active as usize);
         }
         Preview {
             at,
@@ -385,6 +454,38 @@ mod tests {
         assert!(new.resting(16 * HOUR).contains_key("002"));
         assert!(new.resting(26 * HOUR).contains_key("003"));
         assert_eq!(new.update(new.config.clone(), &ids(4), 20 * HOUR), new);
+    }
+    #[test]
+    fn multi_day_breaks_match_live_membership_and_minimum_after_changes() {
+        let mut p = plan(7, 12, None);
+        let mut at = 11 * HOUR;
+        for (n, hours, min) in [(4, 16, 1), (15, 8, 11), (6, 13, 3), (2, 4, 2), (6, 12, 2)] {
+            let mut c = p.config.clone();
+            c.hours = hours;
+            c.minimum = Some(min);
+            p = p.update(c, &ids(n), at);
+            let end = at + 8 * DAY;
+            let intervals = p.breaks(at, end);
+            let mut points = BTreeSet::from([at, end - 1]);
+            for parts in intervals.values() {
+                for [a, b] in parts {
+                    assert!(*a >= at && *b <= end && a < b);
+                    points.extend([*a, *b - 1, *b]);
+                }
+            }
+            points.extend((at..end).step_by(1_800_000));
+            for t in points.into_iter().filter(|&t| t < end) {
+                let sleeping = p.resting(t);
+                for (id, spans) in &intervals {
+                    assert_eq!(
+                        spans.iter().any(|[a, b]| *a <= t && t < *b),
+                        sleeping.contains_key(id.as_str()),
+                        "id {id} at {t} n {n}"
+                    );
+                }
+            }
+            at += 2 * HOUR;
+        }
     }
     fn candidate(id: &str) -> Candidate {
         serde_json::from_value(serde_json::json!({"account_id":id,"session_bound":false,"role":"ordinary","available":true,"weight":1,"in_flight":0,"maximum_concurrency":5})).unwrap()

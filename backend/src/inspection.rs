@@ -2,6 +2,7 @@
 pub mod budget;
 pub mod comparison;
 pub mod storage;
+pub mod windows;
 use crate::{
     host,
     model::{self, Method, ReasoningEffort, Usage},
@@ -13,6 +14,7 @@ use gateway_plugin_sdk::{ErrorCode, PluginFault, client::HostClient};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use storage::{Packed, RETENTION};
+use windows::Current;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +22,10 @@ pub struct Entry {
     pub at: i64,
     method: Method,
     manual: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window: Option<(i64, u8)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    replacement: bool,
     model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key_id: Option<String>,
@@ -167,6 +173,7 @@ pub async fn inspect(
     revision: Option<u64>,
     id: &str,
     origin: Origin<'_>,
+    cycle: Option<&Current>,
     cancel: &CallCancellation,
 ) -> Result<Entry, PluginFault> {
     let c = &plan.config;
@@ -177,8 +184,14 @@ pub async fn inspect(
         Origin::Automatic => false,
         Origin::Comparison(b) => b.mode == comparison::Mode::Now,
     };
-    let interval = if manual { 1 } else { c.interval };
-    if (v.is_some() && !data.due(host::now(), interval)) || !on_duty(plan, id, host::now()) {
+    let cycle = cycle.filter(|_| !manual);
+    let now = host::now();
+    let ready = if let Some(active) = cycle {
+        active.due(plan, id, now, data.timing()?)
+    } else {
+        v.is_none() || data.due(now, if manual { 1 } else { c.interval })
+    };
+    if !ready || !on_duty(plan, id, now) {
         return Err(conflict());
     }
     let mut book = if v.is_some() {
@@ -193,28 +206,37 @@ pub async fn inspect(
         Origin::Manual(m) => m,
         Origin::Comparison(b) => b.method,
         Origin::Automatic if c.automatic && !c.methods.is_empty() => {
-            let m = c.methods[book.index % c.methods.len()];
-            book.index = book.index.wrapping_add(1);
+            let m = cycle.map_or_else(
+                || c.methods[book.index % c.methods.len()],
+                |active| active.window.method(c, book.index),
+            );
+            if c.inspection_mode != crate::policy::InspectionMode::Global {
+                book.index = book.index.wrapping_add(1);
+            }
             m
         }
         Origin::Automatic => return Err(conflict()),
     };
     let tasks = model::tasks(method);
     let target = check(h, plan, id, revision).await?;
-    if let Origin::Comparison(b) = origin
-        && (b.target != target
-            || host::availability(h, &[id.to_owned()])
-                .await?
-                .get(id)
-                .is_none_or(|s| s.blocked.is_some()))
+    if matches!(origin,Origin::Comparison(b) if b.target!=target)
+        || host::availability(h, &[id.to_owned()])
+            .await?
+            .get(id)
+            .is_none_or(|s| s.blocked.is_some())
     {
         return Err(conflict());
     }
     let at = host::now();
+    if cycle.is_some_and(|a| at >= a.window.end) || !on_duty(plan, id, at) {
+        return Err(conflict());
+    }
     let mut e = Entry {
         at,
         method,
         manual,
+        window: cycle.map(|a| (a.window.start, c.interval)),
+        replacement: !manual && matches!(origin, Origin::Comparison(_)),
         model: c.model.clone(),
         key_id: Some(c.key.clone()),
         mapped_model: Some(target.clone()),
@@ -260,7 +282,13 @@ pub async fn inspect(
             }
         }
         if outputs.is_empty() {
-            e.at = host::now()
+            let now = host::now();
+            if cycle.is_some_and(|a| now >= a.window.end) || !on_duty(plan, id, now) {
+                e.status = "skipped".into();
+                e.note = "窗口或值班时段已结束".into();
+                break;
+            }
+            e.at = now;
         }
         e.requests += 1;
         match model::ask(h, id, c, task, &mut e.usage, cancel).await {
@@ -320,6 +348,7 @@ pub async fn reconcile(h: &HostClient, cancel: &CallCancellation) -> Result<(), 
     } else {
         0
     };
+    let cycle = Current::new(&plan, sync.at);
     if slots > 0 {
         // 游标跨维护轮推进，限制单轮私有状态读取和模型并发。
         let ids = plan.ids();
@@ -331,7 +360,12 @@ pub async fn reconcile(h: &HostClient, cancel: &CallCancellation) -> Result<(), 
                 continue;
             }
             let (book, version) = host::get::<Packed>(h, &key(id)).await?;
-            if version.is_none() || book.due(sync.at, plan.config.interval) {
+            let ready = if let Some(active) = &cycle {
+                active.due(&plan, id, sync.at, book.timing()?)
+            } else {
+                version.is_none() || book.due(sync.at, plan.config.interval)
+            };
+            if ready {
                 due.push((book.last, id.clone()))
             }
         }
@@ -351,6 +385,7 @@ pub async fn reconcile(h: &HostClient, cancel: &CallCancellation) -> Result<(), 
     let work = stream::iter(due.into_iter().enumerate())
         .map(|(i, id)| {
             let plan = &plan;
+            let active = cycle.as_ref();
             let group = batch.as_ref().filter(|b| b.running(&id));
             async move {
                 tokio::time::sleep(std::time::Duration::from_millis(i as u64 * 1500)).await;
@@ -360,6 +395,7 @@ pub async fn reconcile(h: &HostClient, cancel: &CallCancellation) -> Result<(), 
                     revision,
                     &id,
                     group.map_or(Origin::Automatic, Origin::Comparison),
+                    active,
                     cancel,
                 )
                 .await;
@@ -397,6 +433,8 @@ mod tests {
                 at,
                 method: Method::Candy,
                 manual: false,
+                window: None,
+                replacement: false,
                 model: "test".into(),
                 key_id: None,
                 mapped_model: None,
@@ -415,6 +453,19 @@ mod tests {
         assert!(!book.due(at + HOUR - 1, 1));
         assert!(book.due(at + HOUR, 1));
         assert!(!book.due(at + HOUR, 2));
+        let mut both = book.unpack().unwrap();
+        let mut manual = both.entries[0].clone();
+        manual.manual = true;
+        manual.at += HOUR;
+        both.entries.push(manual);
+        let mut latest = Packed::pack(&both).unwrap();
+        assert_eq!(latest.timing().unwrap().automatic, at);
+        assert_eq!(latest.timing().unwrap().ready, at + 2 * HOUR);
+        // 升级前的压缩记录缺少最后一次自动巡检时间。
+        let mut legacy = serde_json::to_value(&latest).unwrap();
+        legacy.as_object_mut().unwrap().remove("last_auto");
+        latest = serde_json::from_value(legacy).unwrap();
+        assert_eq!(latest.timing().unwrap().automatic, at);
         let mut running = book.unpack().unwrap();
         running.entries[0].status = "running".into();
         book = Packed::pack(&running).unwrap();

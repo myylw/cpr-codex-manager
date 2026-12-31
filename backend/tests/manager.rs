@@ -189,6 +189,9 @@ impl Fake {
         let (code, o) = self.api(peer, "overview", None).await;
         assert_eq!(code, 200, "{o}");
         let mut config = o["config"].clone();
+        // 0.2.0 的存量配置不含 inspectionMode，保持原有的滚动间隔。
+        config.as_object_mut().unwrap().remove("inspectionMode");
+        config["interval"] = json!(1);
         config["rotation"] = json!(true);
         config["automatic"] = json!(auto);
         config["model"] = json!("test");
@@ -794,4 +797,72 @@ async fn new_settings_reject_missing_models_and_invalid_budgets() {
     }
     assert_eq!(h.state["plan"].0, 1);
     assert!(h.requests.is_empty());
+}
+
+#[tokio::test]
+async fn window_activation_checks_host_then_claims_the_normal_slot_once() {
+    const H: i64 = 3600000;
+    for (mode, replace) in [("global", false), ("individual", true)] {
+        let mut p = Peer::start().await;
+        let mut h = Fake {
+            ids: vec!["a".into(), "b".into(), "c".into()],
+            ..Fake::default()
+        };
+        let (_, o) = h.api(&mut p, "overview", None).await;
+        assert_eq!(o["config"]["inspectionMode"], "global");
+        assert_eq!(o["config"]["interval"], 4);
+        assert_eq!(o["config"]["automatic"], false);
+        let mut d = h.setup(&mut p, false).await;
+        assert_eq!(
+            h.api(&mut p, "overview", None).await.1["config"]["inspectionMode"],
+            "interval"
+        );
+        d["revision"] = json!(1);
+        d["config"]["inspectionMode"] = json!(mode);
+        d["config"]["automatic"] = json!(true);
+        d["config"]["hours"] = json!(16);
+        let now = chrono::Utc::now().timestamp_millis();
+        // 选一个不靠近边界的窗口，构造即将交班的短值班段，无须修改系统时钟。
+        let hours = (1..=16)
+            .find(|&v| (60_000..v * H - 60_000).contains(&((now + 8 * H) % (v * H))))
+            .unwrap();
+        d["config"]["interval"] = json!(hours);
+        assert_eq!(h.api(&mut p, "save", Some(d)).await.0, 200);
+        let rows = &mut h.state.get_mut("plan").unwrap().1["rows"];
+        rows["a"] = json!({"first":now+30_000,"since":now-10_000,"carry":null});
+        for id in ["b", "c"] {
+            rows[id] = json!({"first":now+20*H,"since":now+20*H,"carry":null});
+        }
+        if replace {
+            preview_and_start(&mut h, &mut p, "next", 2).await;
+        }
+        h.duty = Some("offDuty");
+        h.tick(&mut p).await;
+        assert!(h.requests.is_empty());
+        assert!(!h.state.contains_key("inspection-budget"));
+        h.duty = None;
+        h.tick(&mut p).await;
+        assert_eq!(h.requests.len(), 1);
+        let (_, r) = h.api(&mut p, "history", Some(json!(["a"]))).await;
+        let e = &r["entries"]["a"][0];
+        let serial = (now + 8 * H) / (hours * H);
+        assert_eq!(
+            e["method"],
+            if replace {
+                "paths"
+            } else if serial % 2 == 0 {
+                "candy"
+            } else {
+                "ding"
+            }
+        );
+        assert_eq!(e["window"], json!([serial * hours * H - 8 * H, hours]));
+        assert_eq!(e["replacement"].as_bool().unwrap_or(false), replace);
+        assert_eq!(e["manual"], false);
+        drop(p);
+        let mut p = Peer::start().await;
+        h.tick(&mut p).await;
+        assert_eq!(h.state["inspection-budget"].1["used"], 1);
+        assert_eq!(h.requests.len(), 1);
+    }
 }

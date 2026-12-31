@@ -339,6 +339,7 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
                 rev,
                 &m.id,
                 Origin::Manual(m.method),
+                None,
                 &call.cancellation,
             )
             .await?;

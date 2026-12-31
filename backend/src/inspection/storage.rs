@@ -25,6 +25,8 @@ pub(super) struct Packed {
     first: i64,
     pub(super) last: i64,
     running: bool,
+    #[serde(default)]
+    last_auto: Option<i64>,
     data: String,
 }
 impl Packed {
@@ -37,6 +39,7 @@ impl Packed {
         Ok(Self {
             first: book.entries[0].at,
             last: last.at,
+            last_auto: Some(Self::latest_auto(book)),
             running: last.status == "running",
             data: BASE64_STANDARD.encode(compress_to_vec_zlib(&bytes, 6)),
         })
@@ -48,6 +51,25 @@ impl Packed {
         let json =
             decompress_to_vec_zlib_with_limit(&bytes, 1024 * 1024).map_err(|_| host::invalid())?;
         serde_json::from_slice(&json).map_err(|_| host::invalid())
+    }
+    fn latest_auto(book: &Ledger) -> i64 {
+        book.entries
+            .iter()
+            .rev()
+            .find(|e| !e.manual)
+            .map_or(0, |e| e.at)
+    }
+    pub fn timing(&self) -> Result<super::windows::Timing, PluginFault> {
+        if self.last == 0 {
+            return Ok(Default::default());
+        }
+        Ok(super::windows::Timing {
+            ready: self.last + HOUR + if self.running { 120_000 } else { 0 },
+            automatic: match self.last_auto {
+                Some(at) => at,
+                None => Self::latest_auto(&self.unpack()?),
+            },
+        })
     }
     pub fn due(&self, now: i64, interval: u8) -> bool {
         // 认领后进程中断时，额外覆盖父调用可能仍在执行的两分钟。
@@ -212,6 +234,8 @@ mod tests {
                     Method::Candy
                 },
                 manual: false,
+                window: Some((at.div_euclid(HOUR) * HOUR, 1)),
+                replacement: false,
                 model: "gpt-5.5".into(),
                 key_id: Some("fixture-key".into()),
                 mapped_model: Some("gpt-5.5".into()),
