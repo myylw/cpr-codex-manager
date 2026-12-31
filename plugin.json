@@ -3,7 +3,7 @@
   "publisher": "myylw",
   "name": "codex-manager",
   "displayName": "Codex 账号管家",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": "myylw",
   "description": "为 OpenAI 账号安排轮休，按账号巡检、同题横评和批量调整额度上限",
   "license": "MIT",
