@@ -54,7 +54,7 @@ pub fn registration() -> ManagementRegistration {
         pages: vec![ManagementPage {
             id: "manager".into(),
             title: "Codex 账号管家".into(),
-            description: Some("安排账号轮休，查看最近 30 天的模型巡检记录".into()),
+            description: Some("安排账号轮休，查看巡检记录与同题横评结果".into()),
             entry: "web/index.html".into(),
             icon: None,
         }],
