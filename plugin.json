@@ -42,14 +42,14 @@
   "state": [
     {
       "namespace": "manager",
-      "schemaVersion": 1,
+      "schemaVersion": 2,
       "schema": {
         "type": "object"
       },
       "maximumRecords": 10000,
       "maximumBytes": 16777216,
       "maximumValueBytes": 262144,
-      "migratesFrom": []
+      "migratesFrom": [1]
     }
   ]
 }

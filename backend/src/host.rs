@@ -85,7 +85,7 @@ pub async fn get<T: Default + DeserializeOwned>(
     )
     .await?;
     match r.record {
-        Some(row) if row.schema_version == 1 => Ok((
+        Some(row) if row.schema_version == 2 => Ok((
             serde_json::from_value(row.value).map_err(|_| invalid())?,
             Some(row.version),
         )),

@@ -17,6 +17,7 @@ pub fn manifest() -> Result<Manifest, gateway_plugin_sdk::ManifestError> {
 }
 pub fn plugin() -> Result<ComposedPlugin, AuthorError> {
     PluginBuilder::from_json(include_bytes!("../../plugin.json"))?
+        .on(methods::STATE_MIGRATE, inspection::storage::migrate)?
         .management(management::registration(), management::handle)?
         .on(methods::RECONCILE, |call| async move {
             inspection::reconcile(&call.host, &call.cancellation).await?;

@@ -33,8 +33,16 @@ impl Fake {
         let empty = |v: Value| Ok((v, vec![]));
         match m {
             "host.state.get" => empty(
-                json!({"record":self.state.get(&key).map(|(v,x)|json!({"value":x,"schema_version":1,"version":v}))}),
+                json!({"record":self.state.get(&key).map(|(v,x)|json!({"value":x,"schema_version":2,"version":v}))}),
             ),
+            "host.state.delete" => {
+                let old = self.state.get(&key).map(|(v, _)| *v);
+                if old.is_none() || p["expected_version"] != json!(old) || self.conflict {
+                    return Err(PluginFault::new(ErrorCode::Conflict, "模拟删除冲突"));
+                }
+                self.state.remove(&key);
+                empty(json!({"deleted":true}))
+            }
             "host.state.put" => {
                 let old = self.state.get(&key).map(|(v, _)| *v);
                 if p["expected_version"] != json!(old) || (self.conflict && key.starts_with("a-")) {
@@ -377,5 +385,139 @@ async fn host_restrictions_prevent_inspection_without_claiming_cooldown() {
     assert!(h.requests.is_empty());
     h.disabled = false;
     h.tick(&mut p).await;
+    assert_eq!(h.requests.len(), 1);
+}
+
+fn ledger_key(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("a-{:x}", Sha256::digest(id.as_bytes()))
+}
+
+fn sample(at: i64) -> Value {
+    json!({"at":at,"method":"candy","manual":false,"model":"test","effort":null,
+        "version":"v1","status":"pass","note":"符合预期值 21","elapsed":1234,
+        "usage":{"input_tokens":7,"output_tokens":5,"reasoning_tokens":null},"requests":1})
+}
+#[tokio::test]
+async fn migration_and_range_queries_preserve_live_history_and_remove_orphans() {
+    let mut p = Peer::start().await;
+    let mut h = Fake {
+        ids: vec!["a".into(), "b".into()],
+        ..Fake::default()
+    };
+    h.setup(&mut p, false).await;
+    let now = chrono::Utc::now().timestamp_millis();
+    const H: i64 = 3600000;
+    let entries = [721, 719, 337, 169, 49, 25, 23, 1].map(|hours| sample(now - hours * H));
+    let ledger = json!({"index":8,"entries":entries});
+    let records = json!([
+        {"key":ledger_key("a"),"value":ledger,"version":1},
+        {"key":ledger_key("removed"),"value":ledger,"version":2},
+        {"key":"plan","value":h.state["plan"].1,"version":3},
+        {"key":ledger_key("b"),"value":{"index":1,"entries":[sample(now-721*H)]},"version":4},
+        {"key":"sync","value":{"at":0,"cursor":0},"version":5}
+    ]);
+    let body = json!({"namespace":"manager","from_schema_version":1,"to_schema_version":2,"records":records});
+    let resp = p
+        .call_with(
+            "plugin.state.migrate",
+            Stage::Configuration,
+            json!({}),
+            serde_json::to_vec(&body).unwrap(),
+            |m, p, b| h.serve(m, p, b),
+        )
+        .await;
+    result(&resp);
+    let migration: Value = serde_json::from_slice(&resp.payload).unwrap();
+    let changes = &migration["changes"];
+    assert_eq!(changes[1]["action"], "delete");
+    assert_eq!(changes[2]["action"], "keep");
+    assert_eq!(changes[3]["action"], "delete");
+    assert_eq!(changes[4]["value"]["known"].as_array().unwrap().len(), 2);
+    assert_eq!(changes[0]["value"]["first"], now - 719 * H);
+    h.state
+        .insert(ledger_key("a"), (3, changes[0]["value"].clone()));
+    for (days, n) in [(1, 2), (2, 3), (7, 4), (14, 5), (30, 7)] {
+        let (code, v) = h
+            .api(
+                &mut p,
+                "history",
+                Some(json!({"days":days,"ids":["a","removed"]})),
+            )
+            .await;
+        assert_eq!(code, 200);
+        assert_eq!(v["entries"]["a"].as_array().unwrap().len(), n);
+        assert!(v["entries"].get("removed").is_none());
+        assert_eq!(v["requests"], n);
+        assert_eq!(v["tokens"], n * 12);
+    }
+    let (code, v) = h
+        .api(
+            &mut p,
+            "history",
+            Some(json!({"id":"a","start":now-25*H,"end":now-H})),
+        )
+        .await;
+    assert_eq!(code, 200);
+    assert_eq!(v.as_array().unwrap().len(), 2);
+    assert_eq!(v[0]["at"], now - 23 * H);
+    for bad in [
+        json!({"days":31,"ids":["a"]}),
+        json!({"id":"a","start":0,"end":now}),
+        json!({"id":"removed","start":0,"end":H}),
+    ] {
+        assert_eq!(h.api(&mut p, "history", Some(bad)).await.0, 400);
+    }
+}
+
+#[tokio::test]
+async fn cleanup_works_with_features_off_and_distinguishes_disabled_from_deleted() {
+    let mut p = Peer::start().await;
+    let mut h = Fake {
+        ids: vec!["a".into()],
+        ..Fake::default()
+    };
+    let mut d = h.setup(&mut p, false).await;
+    d["revision"] = json!(1);
+    d["config"]["rotation"] = json!(false);
+    d["config"]["scope"] = json!({"type":"fixed","ids":["a"]});
+    assert_eq!(h.api(&mut p, "save", Some(d)).await.0, 200);
+    assert_eq!(
+        h.api(
+            &mut p,
+            "inspect",
+            Some(json!({"revision":2,"id":"a","method":"candy"}))
+        )
+        .await
+        .0,
+        200
+    );
+    let k = ledger_key("a");
+    let current = h.state[&k].clone();
+    h.disabled = true;
+    h.tick(&mut p).await;
+    assert_eq!(h.state[&k], current);
+    assert_eq!(h.state["plan"].1["config"]["scope"]["ids"], json!(["a"]));
+    // 将冷账号账本时钟移到 30 天前，不再写入也应当被回收。
+    use base64::prelude::{BASE64_STANDARD, Engine as _};
+    let old = json!({"index":1,"entries":[sample(1000)]});
+    let data = BASE64_STANDARD.encode(miniz_oxide::deflate::compress_to_vec_zlib(
+        &serde_json::to_vec(&old).unwrap(),
+        6,
+    ));
+    h.state.insert(
+        k.clone(),
+        (
+            7,
+            json!({"first":1000,"last":1000,"running":false,"data":data}),
+        ),
+    );
+    h.tick(&mut p).await;
+    assert!(!h.state.contains_key(&k));
+    h.state.insert(k.clone(), current);
+    h.ids.clear();
+    h.tick(&mut p).await;
+    assert!(!h.state.contains_key(&k));
+    assert_eq!(h.state["plan"].1["config"]["scope"]["ids"], json!([]));
     assert_eq!(h.requests.len(), 1);
 }

@@ -2,7 +2,7 @@ use crate::{
     host::{self, Account},
     inspection::{self, Sync},
     model::Method,
-    policy::{Config, LIMIT, Plan},
+    policy::{Config, DAY, LIMIT, Plan},
 };
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
@@ -47,7 +47,7 @@ pub fn registration() -> ManagementRegistration {
         pages: vec![ManagementPage {
             id: "manager".into(),
             title: "Codex 账号管家".into(),
-            description: Some("安排账号轮休，查看最近 24 小时的模型巡检记录".into()),
+            description: Some("安排账号轮休，查看最近 30 天的模型巡检记录".into()),
             entry: "web/index.html".into(),
             icon: None,
         }],
@@ -71,6 +71,13 @@ struct Manual {
     revision: u64,
     id: String,
     method: Method,
+}
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum HistoryQuery {
+    Legacy(Vec<String>),
+    Range { ids: BTreeSet<String>, days: u8 },
+    Detail { id: String, start: i64, end: i64 },
 }
 fn bad() -> PluginFault {
     PluginFault::new(ErrorCode::InvalidInput, "输入无效")
@@ -186,18 +193,43 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Result<Value, PluginFault
             }
         }
         ("POST", "history") => {
-            let ids: Vec<String> = read(&call.payload)?;
-            if ids.len() > 20 {
-                return Err(bad());
-            }
-            let mut data = BTreeMap::new();
-            for id in ids {
-                if !old.rows.contains_key(&id) {
-                    continue;
+            let now = host::now();
+            match read(&call.payload)? {
+                HistoryQuery::Legacy(ids) if ids.len() <= 20 => {
+                    let mut data = BTreeMap::new();
+                    for id in ids {
+                        if old.rows.contains_key(&id) {
+                            data.insert(
+                                id.clone(),
+                                inspection::history(h, &id, now - DAY, now, now).await?,
+                            );
+                        }
+                    }
+                    Ok(json!({"at":now,"entries":data}))
                 }
-                data.insert(id.clone(), inspection::history(h, &id).await?);
+                HistoryQuery::Range { ids, days }
+                    if ids.len() <= 10 && matches!(days, 1 | 2 | 7 | 14 | 30) =>
+                {
+                    let mut data = inspection::History::new(now);
+                    for id in ids {
+                        if old.rows.contains_key(&id) {
+                            let entries =
+                                inspection::history(h, &id, now - i64::from(days) * DAY, now, now)
+                                    .await?;
+                            data.add(id, entries);
+                        }
+                    }
+                    Ok(json!(data))
+                }
+                HistoryQuery::Detail { id, start, end }
+                    if old.rows.contains_key(&id)
+                        && end > start
+                        && end.saturating_sub(start) <= DAY =>
+                {
+                    Ok(json!(inspection::history(h, &id, start, end, now).await?))
+                }
+                _ => Err(bad()),
             }
-            Ok(json!({"at":host::now(),"entries":data}))
         }
         ("POST", "inspect") => {
             let m: Manual = read(&call.payload)?;

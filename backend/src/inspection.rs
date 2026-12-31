@@ -1,14 +1,16 @@
 //! 账号共享冷却记录。先以宿主版本认领，再执行，进程中断不重放。
+pub mod storage;
 use crate::{
     host,
     model::{self, Method, ReasoningEffort, Usage},
-    policy::{DAY, HOUR, Plan},
+    policy::{Plan, Scope},
 };
 use futures_util::{StreamExt, stream};
 use gateway_plugin_sdk::client::CallCancellation;
 use gateway_plugin_sdk::{ErrorCode, PluginFault, client::HostClient};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use storage::{Packed, RETENTION};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +36,10 @@ pub struct Ledger {
 pub struct Sync {
     pub at: i64,
     cursor: usize,
+    #[serde(default)]
+    known: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    sweep: usize,
 }
 fn key(id: &str) -> String {
     format!("a-{:x}", Sha256::digest(id.as_bytes()))
@@ -41,10 +47,17 @@ fn key(id: &str) -> String {
 fn conflict() -> PluginFault {
     PluginFault::new(ErrorCode::Conflict, "账号当前不能巡检")
 }
-pub async fn history(h: &HostClient, id: &str) -> Result<Vec<Entry>, PluginFault> {
-    let (mut ledger, _) = host::get::<Ledger>(h, &key(id)).await?;
-    let now = host::now();
-    ledger.entries.retain(|e| e.at > now - DAY);
+pub async fn history(
+    h: &HostClient,
+    id: &str,
+    start: i64,
+    end: i64,
+    now: i64,
+) -> Result<Vec<Entry>, PluginFault> {
+    let (mut ledger, _) = storage::read(h, &key(id)).await?;
+    ledger
+        .entries
+        .retain(|e| e.at > start.max(now - RETENTION) && e.at <= end.min(now));
     for e in &mut ledger.entries {
         if e.status == "running" && now - e.at > 120_000 {
             e.status = "unknown".into();
@@ -53,15 +66,45 @@ pub async fn history(h: &HostClient, id: &str) -> Result<Vec<Entry>, PluginFault
     }
     Ok(ledger.entries)
 }
-impl Ledger {
-    fn due(&self, now: i64, interval: u8) -> bool {
-        self.entries.last().is_none_or(|e| {
-            // 没有收到完成记录时，将父调用剩余预算也计入保护期。
-            let uncertainty = if e.status == "running" { 120_000 } else { 0 };
-            now - e.at >= HOUR * i64::from(interval.max(1)) + uncertainty
-        })
+// 只把状态和时间传给时间轴，完整明细按格读取，避免 10 × 720 条明细超过管理桥响应限制。
+#[derive(Default, Serialize)]
+pub struct History {
+    pub entries: std::collections::BTreeMap<String, Vec<Sample>>,
+    pub at: i64,
+    requests: usize,
+    tokens: Option<u64>,
+}
+#[derive(Serialize)]
+pub struct Sample {
+    at: i64,
+    status: String,
+}
+impl History {
+    pub fn new(at: i64) -> Self {
+        Self {
+            at,
+            ..Default::default()
+        }
+    }
+    pub fn add(&mut self, id: String, items: Vec<Entry>) {
+        let mut samples = Vec::with_capacity(items.len());
+        for e in items {
+            self.requests += e.requests;
+            for n in [e.usage.input_tokens, e.usage.output_tokens]
+                .into_iter()
+                .flatten()
+            {
+                self.tokens = Some(self.tokens.unwrap_or_default().saturating_add(n));
+            }
+            samples.push(Sample {
+                at: e.at,
+                status: e.status,
+            });
+        }
+        self.entries.insert(id, samples);
     }
 }
+
 fn on_duty(plan: &Plan, id: &str, at: i64) -> bool {
     plan.rows.contains_key(id) && (!plan.config.rotation || !plan.resting(at).contains_key(id))
 }
@@ -97,10 +140,18 @@ pub async fn inspect(
 ) -> Result<Entry, PluginFault> {
     let c = &plan.config;
     let k = key(id);
-    let (mut book, v) = host::get::<Ledger>(h, &k).await?;
+    let (data, v) = host::get::<Packed>(h, &k).await?;
     let interval = if manual.is_some() { 1 } else { c.interval };
-    if !book.due(host::now(), interval) || !on_duty(plan, id, host::now()) {
+    if (v.is_some() && !data.due(host::now(), interval)) || !on_duty(plan, id, host::now()) {
         return Err(conflict());
+    }
+    let mut book = if v.is_some() {
+        data.unpack()?
+    } else {
+        Ledger::default()
+    };
+    if manual.is_some() {
+        storage::track(h, &k).await?;
     }
     let method = match manual {
         Some(m) => m,
@@ -131,9 +182,9 @@ pub async fn inspect(
         usage: Usage::default(),
         requests: 0,
     };
-    book.entries.retain(|entry| at - entry.at < DAY);
+    book.entries.retain(|entry| at - entry.at < RETENTION);
     book.entries.push(e.clone());
-    let claim = host::put(h, &k, &book, v).await?;
+    let claim = host::put(h, &k, &Packed::pack(&book)?, v).await?;
     let mut outputs = Vec::new();
     let count = tasks.len();
     for task in tasks {
@@ -169,18 +220,22 @@ pub async fn inspect(
     }
     e.elapsed = host::now() - e.at;
     *book.entries.last_mut().unwrap() = e.clone();
-    host::put(h, &k, &book, Some(claim)).await?;
+    host::put(h, &k, &Packed::pack(&book)?, Some(claim)).await?;
     Ok(e)
 }
 
 pub async fn reconcile(h: &HostClient, cancel: &CallCancellation) -> Result<(), PluginFault> {
     let (old, rev) = host::get::<Plan>(h, "plan").await?;
-    if !old.config.rotation && !old.config.automatic {
+    if rev.is_none() {
         return Ok(());
     }
     let accounts = host::directory(h).await?;
     let ids = host::eligible(&accounts, &old.config.scope);
-    let plan = old.update(old.config.clone(), &ids, host::now());
+    let mut config = old.config.clone();
+    if let Scope::Fixed(list) = &mut config.scope {
+        list.retain(|id| accounts.iter().any(|a| &a.id == id));
+    }
+    let plan = old.update(config, &ids, host::now());
     let revision = if plan != old {
         Some(host::put(h, "plan", &plan, rev).await?)
     } else {
@@ -188,6 +243,8 @@ pub async fn reconcile(h: &HostClient, cancel: &CallCancellation) -> Result<(), 
     };
     let (mut sync, v) = host::get::<Sync>(h, "sync").await?;
     sync.at = host::now();
+    sync.known.extend(old.rows.keys().map(|id| key(id)));
+    storage::sweep(h, &mut sync, &accounts).await?;
     let mut due = vec![];
     if plan.config.automatic && !ids.is_empty() {
         // 游标跨维护轮推进，限制单轮私有状态读取和模型并发。
@@ -199,8 +256,8 @@ pub async fn reconcile(h: &HostClient, cancel: &CallCancellation) -> Result<(), 
             if plan.config.rotation && rest.contains_key(id.as_str()) {
                 continue;
             }
-            let (book, _) = host::get::<Ledger>(h, &key(id)).await?;
-            if book.due(sync.at, plan.config.interval) {
+            let (book, version) = host::get::<Packed>(h, &key(id)).await?;
+            if version.is_none() || book.due(sync.at, plan.config.interval) {
                 due.push(id.clone())
             }
             if due.len() == 3 {
@@ -237,10 +294,11 @@ pub async fn reconcile(h: &HostClient, cancel: &CallCancellation) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::HOUR;
     #[test]
     fn cooldown_uses_elapsed_time_not_hour_buckets() {
         let at = 11 * HOUR - 60_000;
-        let mut book = Ledger {
+        let book = Ledger {
             entries: vec![Entry {
                 at,
                 method: Method::Candy,
@@ -256,11 +314,14 @@ mod tests {
             }],
             index: 1,
         };
+        let mut book = Packed::pack(&book).unwrap();
         assert!(!book.due(11 * HOUR, 1));
         assert!(!book.due(at + HOUR - 1, 1));
         assert!(book.due(at + HOUR, 1));
         assert!(!book.due(at + HOUR, 2));
-        book.entries[0].status = "running".into();
+        let mut running = book.unpack().unwrap();
+        running.entries[0].status = "running".into();
+        book = Packed::pack(&running).unwrap();
         assert!(!book.due(at + HOUR, 1));
         assert!(book.due(at + HOUR + 120_000, 1));
     }
