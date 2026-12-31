@@ -14,7 +14,7 @@ function date(value: string) {
 </script>
 
 <template>
-  <ZPopover v-if="row" trigger="hover-click" role="tooltip" placement="bottom-start" :show-after="140">
+  <ZPopover v-if="row" trigger="hover-click" role="tooltip" placement="bottom-start" :show-after="140" :enterable="false">
     <template #reference="{ id, open }">
       <button type="button" class="status" :class="row.rest ? 'off' : row.reason ? 'limited' : 'ready'" :aria-label="`${name} · ${row.label}`" :aria-describedby="open ? id : undefined">
         {{ row.label }}
@@ -57,6 +57,9 @@ function date(value: string) {
 }
 .off {
   color: var(--brand);
+}
+:global([data-z-overlay]:has(> .duty-tip)) {
+  pointer-events: none;
 }
 .duty-tip {
   display: grid;

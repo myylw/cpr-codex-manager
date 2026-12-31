@@ -70,12 +70,12 @@ function timing(c: Cell) {
           <span>{{ marker(c) }}</span>
         </button>
       </template>
-      <div class="peek">
+      <div class="cm-inspection-peek">
         <b>{{ name }} · {{ windowRange(c) }}</b>
         <span v-if="summary(c)">{{ summary(c) }}</span>
         <span v-for="text in timing(c).slice(-4)" :key="text">{{ text }}</span>
         <span v-if="c.samples.length > 4">另有 {{ c.samples.length - 4 }} 次 · 点击查看全部</span>
-        <span v-for="g in c.gaps.slice(0, 4)" :key="g[0]">{{ windowRange({ start: g[0], end: g[1] }) }} · {{ reason(g) }}</span>
+        <span v-for="g in c.gaps.slice(0, 4)" :key="g[0]"><template v-if="g[0] !== c.start || g[1] !== c.end">{{ windowRange({ start: g[0], end: g[1] }) }} · </template>{{ reason(g) }}</span>
         <span v-if="c.gaps.length > 4">另有 {{ c.gaps.length - 4 }} 轮未测</span>
       </div>
     </ZPopover>
@@ -120,7 +120,11 @@ function timing(c: Cell) {
   background: var(--panel);
   transform: translateX(-50%);
 }
-.peek {
+/* 浮层挂在 body 上。鼠标跨行查看记录时必须能直接命中提示下方的色块。 */
+:global([data-z-overlay]:has(> .cm-inspection-peek)) {
+  pointer-events: none;
+}
+.cm-inspection-peek {
   display: grid;
   gap: 5px;
   padding: 12px;
