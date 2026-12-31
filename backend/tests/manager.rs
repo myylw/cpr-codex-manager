@@ -535,7 +535,12 @@ async fn archived_gaps_keep_their_real_windows_and_expire_without_inspections() 
         );
     }
     let saved = h.state[&g].clone();
-    h.state.get_mut(&g).unwrap().1 = json!({"spans":[[1000,2000,"quota"]]});
+    use base64::prelude::{BASE64_STANDARD, Engine as _};
+    let expired = BASE64_STANDARD.encode(miniz_oxide::deflate::compress_to_vec_zlib(
+        br#"[[1000,2000,"quota"]]"#,
+        6,
+    ));
+    h.state.get_mut(&g).unwrap().1 = json!({"data":expired});
     h.state.get_mut("sync").unwrap().1["observations"]["oldest"][&k] = json!(2000);
     assert_eq!(h.api(&mut p, "history", Some(q)).await.1["gaps"], json!({}));
     h.tick(&mut p).await;

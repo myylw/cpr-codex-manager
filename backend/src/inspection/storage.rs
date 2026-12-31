@@ -20,6 +20,20 @@ use std::collections::BTreeSet;
 pub(super) const RETENTION: i64 = 30 * DAY;
 const SWEEP: usize = 24;
 
+pub(super) fn encode<T: Serialize>(value: &T) -> Result<String, PluginFault> {
+    let bytes = serde_json::to_vec(value).map_err(|_| host::invalid())?;
+    if bytes.len() > 1024 * 1024 {
+        return Err(host::invalid());
+    }
+    Ok(BASE64_STANDARD.encode(compress_to_vec_zlib(&bytes, 6)))
+}
+pub(super) fn decode<T: serde::de::DeserializeOwned>(data: &str) -> Result<T, PluginFault> {
+    let bytes = BASE64_STANDARD.decode(data).map_err(|_| host::invalid())?;
+    let json =
+        decompress_to_vec_zlib_with_limit(&bytes, 1024 * 1024).map_err(|_| host::invalid())?;
+    serde_json::from_slice(&json).map_err(|_| host::invalid())
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Packed {
     first: i64,
@@ -31,26 +45,17 @@ pub(super) struct Packed {
 }
 impl Packed {
     pub fn pack(book: &Ledger) -> Result<Self, PluginFault> {
-        let bytes = serde_json::to_vec(book).map_err(|_| host::invalid())?;
-        if bytes.len() > 1024 * 1024 {
-            return Err(host::invalid());
-        }
         let last = book.entries.last().ok_or_else(host::invalid)?;
         Ok(Self {
             first: book.entries[0].at,
             last: last.at,
             last_auto: Some(Self::latest_auto(book)),
             running: last.status == "running",
-            data: BASE64_STANDARD.encode(compress_to_vec_zlib(&bytes, 6)),
+            data: encode(book)?,
         })
     }
     pub fn unpack(&self) -> Result<Ledger, PluginFault> {
-        let bytes = BASE64_STANDARD
-            .decode(&self.data)
-            .map_err(|_| host::invalid())?;
-        let json =
-            decompress_to_vec_zlib_with_limit(&bytes, 1024 * 1024).map_err(|_| host::invalid())?;
-        serde_json::from_slice(&json).map_err(|_| host::invalid())
+        decode(&self.data)
     }
     fn latest_auto(book: &Ledger) -> i64 {
         book.entries
@@ -224,6 +229,48 @@ mod tests {
     };
     use rand::{Rng, SeedableRng, rngs::StdRng};
 
+    #[test]
+    fn dense_gap_history_fits_state_and_page_limits_even_with_manual_samples() {
+        use crate::inspection::gaps::{Cause, Gap};
+        let end = 1_800_000_000_000i64;
+        let spans = (1..=720)
+            .rev()
+            .map(|i| {
+                let a = end - i * HOUR;
+                Gap(
+                    a,
+                    a + HOUR,
+                    if i % 3 == 0 {
+                        Cause::Cooldown
+                    } else {
+                        Cause::Quota
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let packed = encode(&spans).unwrap();
+        assert_eq!(decode::<Vec<Gap>>(&packed).unwrap(), spans);
+        assert!(packed.len() < 8192);
+        let mut page = History::new(end);
+        for i in 0..10 {
+            let id = format!("account-{i}");
+            page.gaps.insert(id.clone(), spans.clone());
+            page.entries.insert(
+                id,
+                spans
+                    .iter()
+                    .map(|g| super::super::Sample {
+                        window: None,
+                        at: g.0,
+                        method: Method::Fingerprint,
+                        status: "unknown".into(),
+                        elapsed: 120000,
+                    })
+                    .collect(),
+            );
+        }
+        assert!(serde_json::to_vec(&page).unwrap().len() < 1024 * 1024);
+    }
     #[test]
     fn thirty_days_of_hourly_samples_fit_the_state_and_management_budgets() {
         let mut rng = StdRng::seed_from_u64(923);

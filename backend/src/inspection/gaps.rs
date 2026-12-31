@@ -1,6 +1,10 @@
 //! 只记录维护实际遇到的阻碍，不生成虚拟巡检，也不参与冷却、预算和题目游标。
 //! 进行中的窗口跟随 sync 原子更新，窗口结束才归档。实测结果永远优先。
-use super::{Entry, RETENTION, key, storage::remove, windows::Current};
+use super::{
+    Entry, RETENTION, key,
+    storage::{decode, encode, remove},
+    windows::Current,
+};
 use crate::host;
 use gateway_plugin_sdk::{PluginFault, client::HostClient};
 use serde::{Deserialize, Serialize};
@@ -39,7 +43,20 @@ pub struct Observations {
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Archive {
-    spans: Vec<Gap>,
+    data: String,
+}
+impl Archive {
+    async fn load(h: &HostClient, k: &str) -> Result<(Vec<Gap>, Option<u64>), PluginFault> {
+        let (log, v) = host::get::<Self>(h, k).await?;
+        Ok((
+            if v.is_none() {
+                Vec::new()
+            } else {
+                decode(&log.data)?
+            },
+            v,
+        ))
+    }
 }
 
 fn archive_key(k: &str) -> String {
@@ -100,15 +117,23 @@ impl Observations {
             return Ok(());
         }
         let name = archive_key(k);
-        let (mut log, version) = host::get::<Archive>(h, &name).await?;
-        log.spans.retain(|g| g.1 > cutoff);
+        let (mut spans, version) = Archive::load(h, &name).await?;
+        spans.retain(|g| g.1 > cutoff);
         if let Some(g) = append
-            && log.spans.last().is_none_or(|last| last.1 < g.1)
+            && spans.last().is_none_or(|last| last.1 < g.1)
         {
-            log.spans.push(g);
+            spans.push(g);
         }
-        if let Some(g) = log.spans.first() {
-            host::put(h, &name, &log, version).await?;
+        if let Some(g) = spans.first() {
+            host::put(
+                h,
+                &name,
+                &Archive {
+                    data: encode(&spans)?,
+                },
+                version,
+            )
+            .await?;
             self.oldest.insert(k.to_owned(), g.1);
         } else {
             if let Some(v) = version {
@@ -130,7 +155,7 @@ impl Observations {
     ) -> Result<Vec<Gap>, PluginFault> {
         let k = key(id);
         let mut gaps = if self.oldest.contains_key(&k) {
-            host::get::<Archive>(h, &archive_key(&k)).await?.0.spans
+            Archive::load(h, &archive_key(&k)).await?.0
         } else {
             Vec::new()
         };

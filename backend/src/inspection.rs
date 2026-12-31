@@ -417,7 +417,10 @@ pub async fn reconcile(h: &HostClient, cancel: &CallCancellation) -> Result<(), 
     // 每轮在游标覆盖的窗口内优先照顾最久未测的账号。相同时间保持游标顺序。
     due.sort_by_key(|(last, _)| *last);
     let mut due = due.into_iter().map(|(_, id)| id).collect::<Vec<_>>();
-    if !due.is_empty() {
+    let admission = async {
+        if due.is_empty() {
+            return Ok::<(), PluginFault>(());
+        }
         let status = host::availability(h, &due).await?;
         due.retain(|id| {
             let Some(s) = status.get(id) else {
@@ -446,8 +449,12 @@ pub async fn reconcile(h: &HostClient, cancel: &CallCancellation) -> Result<(), 
                 .observe(cycle.as_ref(), revision, id, Cause::Missed);
         }
         due.truncate(slots);
+        Ok(())
     }
+    .await;
+    // 即使临时无法核验账号或模型，清理进度与扫描游标也应提交，避免大名单一直卡在同一批。
     host::put(h, "sync", &sync, v).await?;
+    admission?;
     let batch = comparison::claim(h, &plan, revision, &accounts, &mut due).await?;
     let work = stream::iter(due.into_iter().enumerate())
         .map(|(i, id)| {
