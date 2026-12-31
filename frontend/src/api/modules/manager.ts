@@ -51,12 +51,15 @@ export interface Entry {
   requests: number
   usage: { input_tokens: number | null, output_tokens: number | null }
 }
-export interface History { at: number, entries: Record<string, Entry[]> }
+export type Sample = Pick<Entry, 'at' | 'status'>
+export type Days = 1 | 2 | 7 | 14 | 30
+export interface History { at: number, entries: Record<string, Sample[]>, requests: number, tokens: number | null }
 export const manager = {
   overview: () => request<Overview>('overview'),
   preview: (d: Draft) => request<Report>('preview', d),
   save: (d: Draft) => request<{ revision: number }>('save', d),
-  history: (ids: string[]) => request<History>('history', ids),
+  history: (ids: string[], days: Days) => request<History>('history', { ids, days }),
+  details: (id: string, start: number, end: number) => request<Entry[]>('history', { id, start, end }),
   inspect: (revision: number, id: string, method: Method) => request<Entry>('inspect', { revision, id, method }),
 }
 export const hour = 3600000

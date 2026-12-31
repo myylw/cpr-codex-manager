@@ -1,47 +1,150 @@
 <script setup lang="ts">
-import type { Entry, History, Method, Overview } from '@/api/modules/manager'
+import type { Days, Entry, History, Method, Overview, Sample } from '@/api/modules/manager'
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { hour, labels, manager, outcomes, time } from '@/api/modules/manager'
+import HelpTip from './HelpTip.vue'
 
 const props = defineProps<{ saved: Overview, names: Record<string, string>, dirty: boolean, authorized: string[] | null }>()
 const emit = defineEmits<{ busy: [value: boolean] }>()
 const page = ref(0)
 const ids = computed(() => Object.keys(props.saved.current.ranges))
 const visible = computed(() => ids.value.slice(page.value * 10, page.value * 10 + 10))
+const ranges = [1, 2, 7, 14, 30] as const
+const days = ref<Days>(1)
+const step = computed(() => ({ 1: 1, 2: 2, 7: 6, 14: 12, 30: 24 })[days.value])
+const count = computed(() => days.value * 24 / step.value)
 const data = ref<History>()
 const confirm = ref('')
+const manual = ref<Method>('candy')
+const pending = ref('')
+const error = ref('')
+const priority = { error: 6, miss: 5, unknown: 4, running: 3, skipped: 2, pass: 1 }
+interface Cell {
+  start: number
+  end: number
+  peak?: Sample
+  samples: Sample[]
+}
 const selected = ref<{ id: string, at: number }>()
-const detail = computed(() => {
-  const target = selected.value
-  return target && data.value?.entries[target.id]?.find(e => e.at === target.at)
-})
-function show(id: string, entry?: Entry) {
-  if (!entry)
-    return
-  confirm.value = ''
-  selected.value = selected.value?.id === id && selected.value.at === entry.at ? undefined : { id, at: entry.at }
-}
-function ask(id: string) {
-  selected.value = undefined
-  confirm.value = confirm.value === id ? '' : id
-}
+const details = ref<Entry[]>([])
+const detail = computed(() => details.value.find(e => e.at === selected.value?.at))
 function timestamp(at: number) {
   const day = new Date(at)
   return `${day.getMonth() + 1} 月 ${day.getDate()} 日 ${time(at)}`
 }
-const manual = ref<Method>('candy')
-const pending = ref('')
-const error = ref('')
-
+function tick(at: number) {
+  const d = new Date(at)
+  return days.value === 1 ? time(at) : `${d.getMonth() + 1}/${d.getDate()}${days.value === 2 ? ` ${time(at)}` : ''}`
+}
+function describe(cell: Cell) {
+  const interval = `${timestamp(cell.start)} – ${timestamp(cell.end)}`
+  if (!cell.peak)
+    return `${interval} · 无记录`
+  const counts = new Map<string, number>()
+  for (const e of cell.samples)
+    counts.set(e.status, (counts.get(e.status) ?? 0) + 1)
+  return `${interval} · ${Array.from(counts, ([k, v]) => `${outcomes[k as Sample['status']]} ${v} 次`).join('、')}`
+}
+function isOpen(id: string, cell: Cell) {
+  const s = selected.value
+  return !!s && s.id === id && cell.start < s.at && s.at <= cell.end
+}
+let detailSeq = 0
+function close() {
+  detailSeq++
+  selected.value = undefined
+  details.value = []
+}
+async function show(id: string, cell: Cell, at?: number) {
+  if (!cell.peak)
+    return
+  if (at === undefined && isOpen(id, cell)) {
+    close()
+    return
+  }
+  const n = ++detailSeq
+  confirm.value = ''
+  error.value = ''
+  selected.value = { id, at: at ?? cell.peak.at }
+  try {
+    const entries = await manager.details(id, cell.start, cell.end)
+    if (n !== detailSeq)
+      return
+    details.value = entries
+    if (!detail.value)
+      close()
+  }
+  catch (e) {
+    if (n === detailSeq) {
+      close()
+      error.value = String(e)
+    }
+  }
+}
+function ask(id: string) {
+  close()
+  confirm.value = confirm.value === id ? '' : id
+}
+function blocked(id: string, now: number, latest?: Sample) {
+  const state = props.saved.availability?.[id]
+  const config = props.saved.config
+  if (props.dirty)
+    return '请先保存'
+  if (!state)
+    return '状态待确认'
+  if (state.blocked)
+    return state.blocked
+  if (!config.key || !config.model)
+    return '未配置'
+  if (!props.authorized?.includes(id))
+    return '未授权'
+  if (config.rotation && props.saved.current.ranges[id]?.some(([a, b]) => a <= now && now < b))
+    return '休息中'
+  if (latest && latest.at + hour > now)
+    return `冷却至 ${time(latest.at + hour)}`
+  return ''
+}
+const rows = computed(() => visible.value.map((id) => {
+  const entries = data.value?.entries[id] || []
+  const now = data.value?.at || Date.now()
+  const start = now - days.value * 24 * hour
+  const width = step.value * hour
+  const cells: Cell[] = Array.from({ length: count.value }, (_, i) => ({
+    start: start + i * width,
+    end: start + (i + 1) * width,
+    samples: [],
+  }))
+  // 与服务端一致，左开右闭。相同严重程度时优先打开最新一次。
+  for (const e of entries) {
+    const c = cells[Math.ceil((e.at - start) / width) - 1]
+    if (c) {
+      c.samples.push(e)
+      if (!c.peak || priority[e.status] >= priority[c.peak.status])
+        c.peak = e
+    }
+  }
+  return { id, cells, reason: blocked(id, now, entries.at(-1)) }
+}))
 let seq = 0
-onUnmounted(() => seq++)
+onUnmounted(() => {
+  seq++
+  detailSeq++
+})
 async function refresh() {
   const n = ++seq
   try {
-    const r = await manager.history(visible.value)
-    if (n === seq) {
-      data.value = r
-      error.value = ''
+    const r = await manager.history(visible.value, days.value)
+    if (n !== seq)
+      return
+    data.value = r
+    error.value = ''
+    const s = selected.value
+    if (s) {
+      const cell = rows.value.find(row => row.id === s.id)?.cells.find(c => isOpen(s.id, c))
+      if (cell?.peak)
+        await show(s.id, cell, s.at)
+      else
+        close()
     }
   }
   catch (e) {
@@ -49,36 +152,21 @@ async function refresh() {
       error.value = String(e)
   }
 }
-watch(visible, (next, prev) => {
-  if (prev && JSON.stringify(next) === JSON.stringify(prev)) {
+watch([visible, days], ([next, d], [prev, oldDays]) => {
+  if (prev && oldDays === d && JSON.stringify(next) === JSON.stringify(prev)) {
     void refresh()
     return
   }
   if (page.value > 0 && !next.length)
     page.value = 0
   data.value = undefined
-  selected.value = undefined
+  close()
   confirm.value = ''
+  error.value = ''
   void refresh()
 }, { immediate: true })
 watch([manual, () => props.dirty, () => props.saved.revision], () => {
   confirm.value = ''
-})
-const rows = computed(() => visible.value.map((id) => {
-  const entries = data.value?.entries[id] || []
-  const now = data.value?.at || Date.now()
-  const start = now - 24 * hour
-  const cells = Array.from({ length: 24 }, (_, i) => entries.find(e => e.at > start + i * hour && e.at <= start + (i + 1) * hour))
-  const latest = entries.at(-1)
-  const rest = props.saved.config.rotation && props.saved.current.ranges[id]?.some(([a, b]) => a <= now && now < b)
-  const state = props.saved.availability?.[id]
-  const reason = props.dirty ? '请先保存' : !state ? '状态待确认' : state.blocked || (!props.saved.config.key || !props.saved.config.model ? '未配置' : !props.authorized?.includes(id) ? '未授权' : rest ? '休息中' : latest && latest.at + hour > now ? `冷却至 ${time(latest.at + hour)}` : '')
-  return { id, cells, reason }
-}))
-const totals = computed(() => {
-  const entries = Object.values(data.value?.entries ?? {}).flat()
-  const measured = entries.filter(e => e.usage.input_tokens !== null || e.usage.output_tokens !== null)
-  return { requests: entries.reduce((s, e) => s + e.requests, 0), tokens: measured.length ? measured.reduce((s, e) => s + (e.usage.input_tokens ?? 0) + (e.usage.output_tokens ?? 0), 0).toLocaleString() : '暂无数据' }
 })
 async function run(id: string) {
   if (!props.saved.revision || pending.value || props.dirty)
@@ -88,6 +176,7 @@ async function run(id: string) {
   confirm.value = ''
   try {
     const entry = await manager.inspect(props.saved.revision, id, manual.value)
+    details.value = [entry]
     selected.value = { id, at: entry.at }
     await refresh()
   }
@@ -104,14 +193,26 @@ async function run(id: string) {
 <template>
   <section>
     <div class="line">
-      <h2>过去 24 小时 <small>已保存的账号范围</small></h2><button @click="refresh">
-        刷新记录
-      </button>
+      <h2>
+        巡检记录<HelpTip label="巡检记录">
+          按已保存的账号范围显示，向前滚动统计，最多保留 30 天。同一格内优先显示请求失败、偏差或证据不足，点击查看每次结果。指纹只反映与参考样本的相似程度，单次结果不能证明模型身份。
+        </HelpTip>
+      </h2>
+      <div class="actions">
+        <div class="range" role="group" aria-label="巡检时间范围">
+          <button v-for="d in ranges" :key="d" :aria-pressed="days === d" :disabled="!!pending" :class="{ chosen: days === d }" @click="days = d">
+            {{ d === 1 ? '24H' : `${d}d` }}
+          </button>
+        </div>
+        <button :disabled="!!pending" @click="refresh">
+          刷新记录
+        </button>
+      </div>
     </div>
     <div v-if="ids.length">
       <div class="line">
-        <p class="muted">
-          本页共 {{ totals.requests }} 次请求 · Token 用量 {{ totals.tokens }}
+        <p v-if="data" class="muted">
+          每格 {{ step }} 小时 · 本页 {{ data.requests.toLocaleString() }} 次请求 · Token 用量 {{ data.tokens?.toLocaleString() ?? '暂无数据' }}
         </p>
         <label for="cm-manual">手动检测<select id="cm-manual" v-model="manual" :disabled="!!pending"><option v-for="(label, key) in labels" :key="key" :value="key">{{ label }}</option></select></label>
       </div>
@@ -121,15 +222,15 @@ async function run(id: string) {
       <div v-if="data" class="timeline">
         <div class="track ticks">
           <span>账号</span><div class="scale">
-            <span v-for="i in [24, 18, 12, 6, 0]" :key="i">{{ time(data.at - i * hour) }}</span>
+            <span v-for="i in [24, 18, 12, 6, 0]" :key="i">{{ tick(data.at - i * days * hour) }}</span>
           </div><span>操作</span>
         </div>
         <template v-for="row in rows" :key="row.id">
           <div class="track">
             <span class="name" :title="row.id">{{ names[row.id] || row.id }}</span>
-            <div class="cells">
-              <button v-for="(cell, i) in row.cells" :key="i" class="cell" :disabled="!cell" :class="cell?.status || 'empty'" :title="cell ? `${time(cell.at)} ${labels[cell.method]} · ${cell.note}` : '暂无记录'" :aria-label="cell ? `${names[row.id] || row.id} ${timestamp(cell.at)} ${labels[cell.method]} ${outcomes[cell.status]}` : '无记录'" :aria-pressed="!!cell && selected?.id === row.id && selected.at === cell.at" @click="show(row.id, cell)">
-                {{ cell ? ({ miss: '×', unknown: '?', error: '!', pass: '', running: '…', skipped: '–' })[cell.status] : '' }}
+            <div class="cells" :style="{ gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))` }">
+              <button v-for="(cell, i) in row.cells" :key="i" class="cell" :disabled="!cell.peak" :class="cell.peak?.status || 'empty'" :title="describe(cell)" :aria-label="`${names[row.id] || row.id} ${describe(cell)}`" :aria-pressed="isOpen(row.id, cell)" @click="show(row.id, cell)">
+                {{ cell.peak ? ({ miss: '×', unknown: '?', error: '!', pass: '', running: '…', skipped: '–' })[cell.peak.status] : '' }}
               </button>
             </div>
             <button class="action" :disabled="!!row.reason || !!pending" :aria-expanded="confirm === row.id" @click="ask(row.id)">
@@ -149,9 +250,17 @@ async function run(id: string) {
           </div>
           <div v-if="selected?.id === row.id && detail" class="note detail" role="status">
             <div class="line">
-              <b>{{ names[row.id] || row.id }} · {{ timestamp(detail.at) }} · {{ labels[detail.method] }} · {{ outcomes[detail.status] }}</b><button @click="selected = undefined">
-                收起
-              </button>
+              <b>{{ names[row.id] || row.id }} · {{ timestamp(detail.at) }} · {{ labels[detail.method] }} · {{ outcomes[detail.status] }}</b>
+              <div class="actions">
+                <select v-if="details.length > 1" v-model="selected.at" aria-label="该时段的巡检明细">
+                  <option v-for="(e, i) in details" :key="e.at" :value="e.at">
+                    {{ i + 1 }}/{{ details.length }} · {{ time(e.at) }} · {{ outcomes[e.status] }}
+                  </option>
+                </select>
+                <button @click="close">
+                  收起
+                </button>
+              </div>
             </div>
             <p>{{ detail.note }}</p>
             <small>{{ detail.model }} / {{ detail.effort || '默认' }} · {{ detail.manual ? '手动' : '自动' }} · {{ detail.elapsed }} ms · 输入 {{ detail.usage.input_tokens ?? '—' }} / 输出 {{ detail.usage.output_tokens ?? '—' }} · {{ detail.version }}</small>
@@ -168,9 +277,6 @@ async function run(id: string) {
           下一页
         </button>
       </div>
-      <p class="muted">
-        每格 1 小时，点有颜色的格子查看记录。指纹仅反映与参考样本的相似程度，单次结果不能证明模型身份。
-      </p>
     </div>
     <p v-else class="muted">
       保存包含账号的配置后，可查看记录并手动检测。
@@ -182,6 +288,29 @@ async function run(id: string) {
 </template>
 
 <style scoped>
+.range {
+  display: inline-flex;
+  padding: 3px;
+  border: 1px solid var(--edge);
+  border-radius: 9px;
+}
+.range button {
+  border: 0;
+  font-size: 13px;
+  font-weight: 550;
+  padding: 5px 12px;
+}
+.range button:hover {
+  color: var(--brand);
+}
+@media (max-width: 720px) {
+  .range button {
+    padding: 5px 8px;
+  }
+  .scale span:nth-child(3) {
+    display: none;
+  }
+}
 .cell[aria-pressed='true'] {
   outline: 2px solid var(--fg);
   outline-offset: 1px;
