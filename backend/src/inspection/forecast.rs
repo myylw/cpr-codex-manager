@@ -194,8 +194,14 @@ pub fn project(plan: &Plan, now: i64, data: Inputs) -> Forecast {
                     method: Some(method),
                     replacement: forced.is_some(),
                 });
+                // 已到期但宿主尚未认领时，按下一个维护分钟估计后窗的最早可用时间。
+                let predicted = if at == now {
+                    ((at + 59_999) / 60_000 * 60_000).min(w.end - 1)
+                } else {
+                    at
+                };
                 a.timing = Timing {
-                    ready: at + HOUR,
+                    ready: predicted + HOUR,
                     automatic: at,
                 };
                 if forced.is_none() && c.inspection_mode == InspectionMode::Individual {

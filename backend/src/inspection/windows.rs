@@ -110,7 +110,9 @@ impl Calendar {
             .chain_update(salt.to_le_bytes())
             .chain_update(id.as_bytes())
             .finalize();
-        let mut rank = (u64::from_le_bytes(digest[..8].try_into().unwrap()) % len as u64) as i64;
+        // 固定相对位置。按比例映射才能让冷却只变化几毫秒时，计划点也只微调几毫秒。
+        let sample = u64::from_le_bytes(digest[..8].try_into().unwrap());
+        let mut rank = ((u128::from(sample) * len as u128) >> 64) as i64;
         for (a, b, size) in spans {
             if rank < size {
                 let at = (a + rank).max(ready);
@@ -241,6 +243,20 @@ mod tests {
         assert_eq!(c.pick("a", w, &off, DAY, w.end), None);
         assert_eq!(c.pick("a", w, &off, DAY, w.end - 5000), Some(w.end - 5000));
         assert!(c.pick("a", w, &off, DAY, w.start + HOUR).unwrap() >= w.start + 3 * HOUR);
+    }
+    #[test]
+    fn slight_changes_to_cooldown_never_redraw_an_entire_window() {
+        let p = plan(1, false, 4, DAY);
+        let w = Window::at(2 * DAY, 4);
+        let calendar = Calendar::new(&p, w.start, w.end);
+        for i in 0..100 {
+            let when = |delta| {
+                calendar
+                    .pick(&i.to_string(), w, &[], DAY, w.start + HOUR + delta)
+                    .unwrap()
+            };
+            assert!((0..=100).contains(&(when(100) - when(0))));
+        }
     }
     #[test]
     fn late_join_and_one_hour_guard_survive_a_restart() {
