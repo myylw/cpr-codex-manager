@@ -79,7 +79,12 @@ impl Fake {
                 } else {
                     self.read_group = true;
                     if self.account_page {
-                        let items=self.ids.iter().map(|id|json!({"id":id,"enabled":!self.disabled,"status":self.status.unwrap_or("normal"),"scheduleDuty":self.duty})).collect::<Vec<_>>();
+                        let items=self.ids.iter().map(|id|json!({
+                            "id":id,"enabled":!self.disabled,"status":self.status.unwrap_or("normal"),"scheduleDuty":self.duty,
+                            "capacity":{"usedSlots":2,"totalSlots":5},
+                            "quota":{"windows":[{"key":"codex:18000s","accountWide":true,"usedPercent":85,"resetAt":"2027-01-01T00:00:00Z"}]},
+                            "quotaSettings":{"codex:18000s":{"limitPercent":80,"warmup":{"model":"private"}}}
+                        })).collect::<Vec<_>>();
                         return Ok((json!({"eof":false,"trailers":null}),serde_json::to_vec(&json!({"code":200,"data":{"items":items,"page":{"page":1,"totalPages":1}}})).unwrap()));
                     }
                     Ok((
@@ -492,6 +497,26 @@ async fn migration_and_range_queries_preserve_live_history_and_remove_orphans() 
     ] {
         assert_eq!(h.api(&mut p, "history", Some(bad)).await.0, 400);
     }
+}
+
+#[tokio::test]
+async fn overview_exposes_only_safe_quota_and_capacity_fields() {
+    let mut p = Peer::start().await;
+    let mut h = Fake {
+        ids: vec!["a".into()],
+        status: Some("quota_paused"),
+        ..Fake::default()
+    };
+    let (_, data) = h.api(&mut p, "overview", None).await;
+    let a = &data["availability"]["a"];
+    assert_eq!(a["blocked"], "额度暂停");
+    assert_eq!(a["capacity"]["usedSlots"], 2);
+    assert_eq!(
+        a["short"],
+        json!({"used":85.0,"limit":80,"stale":false,"resetAt":"2027-01-01T00:00:00Z"})
+    );
+    assert!(a["week"].is_null());
+    assert!(h.requests.is_empty());
 }
 
 #[tokio::test]

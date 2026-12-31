@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-const SHORT: &str = "codex:18000s";
-const WEEK: &str = "codex:604800s";
+pub const SHORT: &str = "codex:18000s";
+pub const WEEK: &str = "codex:604800s";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,9 +31,12 @@ struct Group {
 struct Capabilities {
     quota_settings_supported: bool,
 }
-#[derive(Deserialize)]
-struct Quota {
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Quota {
+    #[serde(default)]
     windows: Vec<Window>,
+    pub rate_limited_until: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +44,24 @@ struct Window {
     key: String,
     account_wide: bool,
     used_percent: Option<f64>,
+    reset_at: Option<String>,
+    #[serde(default)]
+    stale: bool,
+}
+impl Quota {
+    pub fn bucket(&self, settings: &Value, key: &str) -> Option<Value> {
+        let window = self.windows.iter().find(|w| w.key == key);
+        let existing = settings.get(key);
+        if !window.map_or(existing.is_some(), |w| w.account_wide) {
+            return None;
+        }
+        Some(json!({
+            "limit":existing.and_then(|v|v.get("limitPercent")),
+            "used":window.and_then(|w|w.used_percent),
+            "resetAt":window.and_then(|w|w.reset_at.as_deref()),
+            "stale":window.is_some_and(|w|w.stale)
+        }))
+    }
 }
 
 #[derive(Deserialize, Copy, Clone)]
@@ -67,14 +88,7 @@ impl Account {
         if !self.capabilities.quota_settings_supported {
             return None;
         }
-        let window = self.quota.windows.iter().find(|w| w.key == key);
-        let existing = self.quota_settings.get(key);
-        if !window.map_or(existing.is_some(), |w| w.account_wide) {
-            return None;
-        }
-        Some(
-            json!({"limit":existing.and_then(|v|v.get("limitPercent")),"used":window.and_then(|w|w.used_percent)}),
-        )
+        self.quota.bucket(&self.quota_settings, key)
     }
 
     fn view(&self) -> Value {

@@ -80,6 +80,10 @@ export default antfu(
     },
   },
   {
+    files: ['tests/**/*.test.mjs'],
+    rules: { 'test/no-import-node-test': 'off' },
+  },
+  {
     files: ['**/*.vue'],
     plugins: {
       'template-style': templateStylePlugin,

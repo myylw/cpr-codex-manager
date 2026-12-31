@@ -297,7 +297,7 @@ onMounted(() => void load())
               </div>
             </section>
             <section :aria-busy="pending">
-              <Timeline v-if="report" :p="report.preview" :names="names" :target="config.hours" :active="config.rotation" :simulated="simulation" :backfill="config.backfill" />
+              <Timeline v-if="report" :p="report.preview" :names="names" :target="config.hours" :active="config.rotation" :simulated="simulation" :backfill="config.backfill" :saved="saved" :draft="dirty || pending" />
               <p v-else-if="pending">
                 正在计算排班…
               </p>

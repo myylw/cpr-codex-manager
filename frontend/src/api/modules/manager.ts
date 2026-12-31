@@ -30,12 +30,20 @@ export interface Preview extends Summary {
   minimum: number
   ranges: Record<string, [number, number][]>
 }
+export interface Availability {
+  scheduled: boolean
+  blocked: string | null
+  capacity: { usedSlots: number | null, totalSlots: number | null }
+  rateLimitedUntil: string | null
+  short: Bucket | null
+  week: Bucket | null
+}
 export interface Overview {
   budget: { used: number, resetAt: number }
   questions: { method: Method, version: string, context: string, prompt: string, expected: string }[]
   groups: Record<string, string>
   accounts: Account[]
-  availability: Record<string, { scheduled: boolean, blocked: string | null }> | null
+  availability: Record<string, Availability> | null
   revision: number | null
   config: Config
   keys: Named[]
@@ -81,7 +89,7 @@ export type Sample = Pick<Entry, 'at' | 'status' | 'elapsed' | 'method'> & { win
 export type Days = 1 | 2 | 7 | 14 | 30
 export interface History { at: number, last: Record<string, number>, entries: Record<string, Sample[]>, requests: number, tokens: number | null }
 export type LimitEdit = 'keep' | 'clear' | { set: number }
-export interface Bucket { limit: number | null, used: number | null }
+export interface Bucket { limit: number | null, used: number | null, resetAt: string | null, stale: boolean }
 export interface QuotaRow extends Named { stamp: string, groups: string[], short: Bucket | null, week: Bucket | null }
 export interface QuotaDraft { targets: Record<string, string>, short: LimitEdit, week: LimitEdit }
 export type CompareMode = 'next' | 'now'

@@ -4,6 +4,7 @@ import { ZButton } from '@codex-proxy/ui'
 import { ArrowRight, RefreshCw } from '@lucide/vue'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { manager } from '@/api/modules/manager'
+import { dutySnapshot, quotaImpact } from './duty'
 import HelpTip from './HelpTip.vue'
 
 const props = defineProps<{ groups: Record<string, string> }>()
@@ -13,6 +14,7 @@ const group = ref('')
 const search = ref('')
 const picked = ref<string[]>([])
 const review = ref(false)
+const snapshot = ref<ReturnType<typeof dutySnapshot>>()
 const saving = ref(false)
 const loading = ref(false)
 const error = ref('')
@@ -48,8 +50,41 @@ const risk = computed(() => affected.value.filter(a => windows.some(({ id }) => 
   if (!b || !changed(a, id))
     return false
   const n = target(b, id)
-  return n !== null && b.used !== null && b.used >= n
+  return n !== null && b.used !== null && !b.stale && b.used >= n
 })))
+const uncertainUsage = computed(() => affected.value.some(a => windows.some(({ id }) => {
+  const b = a[id]
+  return b && changed(a, id) && target(b, id) !== null && (b.stale || b.used === null)
+})))
+const impact = computed(() => snapshot.value && !snapshot.value.unknown && !uncertainUsage.value
+  ? quotaImpact(snapshot.value, risk.value)
+  : null)
+async function preview() {
+  const original = affected.value
+  loading.value = true
+  error.value = ''
+  notice.value = ''
+  snapshot.value = undefined
+  try {
+    // 重新读取额度与已保存的排班。草稿、模拟账号和其他管理页的变化不能混入本次估算。
+    const [fresh, saved] = await Promise.all([manager.quotas(), manager.overview().catch(() => null)])
+    rows.value = fresh
+    if (original.length !== affected.value.length || original.some(a => !affected.value.some(b => b.id === a.id && b.stamp === a.stamp))) {
+      resetSelection()
+      error.value = '账号或配置已变化，请重新选择。'
+      return
+    }
+    if (saved?.revision && Object.keys(saved.current.ranges).length)
+      snapshot.value = dutySnapshot(saved)
+    review.value = true
+  }
+  catch (e) {
+    error.value = String(e)
+  }
+  finally {
+    loading.value = false
+  }
+}
 function limit(n: number | null) {
   return n === null ? '不限' : `${n}%`
 }
@@ -119,7 +154,7 @@ async function submit() {
         <RefreshCw :size="14" />刷新额度
       </ZButton>
     </div>
-    <div class="limits">
+    <fieldset :disabled="loading" class="limits">
       <div v-for="w in windows" :key="w.id" class="limit">
         <b>{{ w.name }}额度上限</b>
         <div class="actions">
@@ -139,7 +174,7 @@ async function submit() {
           </template>
         </div>
       </div>
-    </div>
+    </fieldset>
     <div v-if="invalid || error" role="alert" class="hint">
       {{ error || '上限需为 1 至 100 的整数。' }}
     </div>
@@ -147,7 +182,7 @@ async function submit() {
       {{ notice }}
     </p>
     <div class="line">
-      <div v-if="!review" class="controls">
+      <fieldset v-if="!review" class="controls" :disabled="loading">
         <select v-model="group" aria-label="按分组筛选" :disabled="loading || saving">
           <option value="">
             全部分组
@@ -157,7 +192,7 @@ async function submit() {
           </option>
         </select>
         <input v-model="search" type="search" aria-label="搜索账号" placeholder="搜索账号" :disabled="loading || saving">
-      </div>
+      </fieldset>
       <b v-else>确认变更 · {{ affected.length }} 个账号</b>
       <div class="actions">
         <template v-if="review">
@@ -170,7 +205,7 @@ async function submit() {
         </template>
         <template v-else>
           <small>已选 {{ picked.length }} / {{ eligible.length }} 个可操作账号</small>
-          <ZButton type="primary" class="save" :disabled="loading || saving || invalid || !affected.length" @click="review = true; notice = ''">
+          <ZButton type="primary" class="save" :disabled="loading || saving || invalid || !affected.length" @click="preview">
             预览变更（{{ affected.length }}）
           </ZButton>
         </template>
@@ -178,6 +213,11 @@ async function submit() {
     </div>
     <div v-if="review && risk.length" class="hint">
       按最近用量，{{ risk.length }} 个账号已达到新上限，应用后可能暂停接收新请求。{{ risk.map(a => a.name).join('、') }}
+    </div>
+    <div v-if="review && snapshot" class="controls">
+      <b>值班影响<HelpTip label="值班影响">仅统计已保存排班中当前可用的值班账号。每个账号最多扣减一次，不预判解除限制后恢复或临时补位。</HelpTip></b>
+      <span v-if="impact">预计可用 {{ impact.before }} → {{ impact.after }} 个<span v-if="impact.before && !impact.after"> · 当前值班账号可能全部不可用</span></span>
+      <span v-else>账号状态或用量不完整，暂无法估算</span>
     </div>
     <p v-if="loading" class="muted">
       正在读取账号额度…

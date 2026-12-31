@@ -374,10 +374,21 @@ pub async fn quota_accounts(h: &HostClient) -> Result<Vec<crate::quota::Account>
     Err(invalid())
 }
 
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Capacity {
+    used_slots: Option<u64>,
+    total_slots: Option<u64>,
+}
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Availability {
     pub scheduled: bool,
     pub blocked: Option<&'static str>,
+    capacity: Capacity,
+    short: Option<serde_json::Value>,
+    week: Option<serde_json::Value>,
+    rate_limited_until: Option<String>,
 }
 
 // access.check 只校验访问范围。临时状态不改变排班顺序，巡检认领前另行核验。
@@ -392,6 +403,12 @@ pub async fn availability(
         enabled: bool,
         status: String,
         schedule_duty: Option<String>,
+        #[serde(default)]
+        capacity: Capacity,
+        #[serde(default)]
+        quota: crate::quota::Quota,
+        #[serde(default)]
+        quota_settings: serde_json::Value,
     }
     #[derive(Deserialize)]
     struct Page {
@@ -441,6 +458,10 @@ pub async fn availability(
                 Availability {
                     scheduled: item.schedule_duty.is_some(),
                     blocked,
+                    capacity: item.capacity,
+                    short: item.quota.bucket(&item.quota_settings, crate::quota::SHORT),
+                    week: item.quota.bucket(&item.quota_settings, crate::quota::WEEK),
+                    rate_limited_until: item.quota.rate_limited_until,
                 },
             );
         }
